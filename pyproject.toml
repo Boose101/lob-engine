@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "lob-engine"
+version = "0.1.0"
+description = "Limit order book engine with a Rust core and Python research tooling"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+bindings = "pyo3"
+features = ["extension-module"]
+manifest-path = "crates/lob-py/Cargo.toml"
+module-name = "lob_engine._core"
+python-source = "python"
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]

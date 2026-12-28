@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lob-core",
+    "crates/lob-ring",
+    "crates/lob-feed",
+    "crates/lob-sim",
+    "crates/lob-bench",
+    "crates/lob-py",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+lob-core = { path = "crates/lob-core" }
+lob-ring = { path = "crates/lob-ring" }
+lob-feed = { path = "crates/lob-feed" }
+lob-sim = { path = "crates/lob-sim" }
+lob-bench = { path = "crates/lob-bench" }
+lob-py = { path = "crates/lob-py" }
+
+# External crates
+criterion = "0.5"
+hdrhistogram = "7"
+proptest = "1"
+pyo3 = "0.22"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

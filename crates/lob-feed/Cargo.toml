@@ -1,0 +1,11 @@
+[package]
+name = "lob-feed"
+description = "Market data feeds for lob-engine (placeholder)"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lob-core.workspace = true

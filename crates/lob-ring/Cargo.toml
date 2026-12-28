@@ -1,0 +1,8 @@
+[package]
+name = "lob-ring"
+description = "SPSC ring buffer for lob-engine (placeholder pending RFC 0001)"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

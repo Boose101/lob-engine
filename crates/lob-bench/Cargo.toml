@@ -1,0 +1,23 @@
+[package]
+name = "lob-bench"
+description = "Benchmark harness for lob-engine"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Keep the default libtest harness from receiving Criterion's CLI flags.
+bench = false
+
+[dependencies]
+hdrhistogram.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+lob-core.workspace = true
+
+[[bench]]
+name = "baseline"
+harness = false

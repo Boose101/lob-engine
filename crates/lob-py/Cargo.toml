@@ -1,0 +1,21 @@
+[package]
+name = "lob-py"
+description = "Python bindings for lob-engine"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Enabled by maturin (see pyproject.toml); also switches on the optional `pyo3`
+# dependency. Off by default, so `cargo test --workspace` neither needs nor
+# links Python.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { workspace = true, optional = true }
