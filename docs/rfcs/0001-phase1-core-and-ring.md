@@ -1,8 +1,8 @@
 # RFC 0001: Phase 1 — `lob-core` L3 Matching Engine & `lob-ring` Lock-Free SPSC
 
-- **Status:** Approved (Principal Engineer Rust Reviewed + Tech Lead Approved — Ready for Jonah's Review & Phase 1 Implementation)
+- **Status:** Revised Draft (Decision #1 Updated to Paged Growable Slab — Pending Principal Engineer Rust Sign-Off)
 - **Owner:** Senior Software Engineer - (LOB Engine, Systems)
-- **Reviewers:** Principal Engineer - (Rust) (Approved w/ nits folded below), Tech Lead - (LOB Engine) (Approved)
+- **Reviewers:** Principal Engineer - (Rust) (Initial review folded; Decision #1 revision pending sign-off), Tech Lead - (LOB Engine)
 - **Target Box:** Linux x86_64, 8-core Intel Xeon (48 KiB L1d / 2 MiB L2 per core, 320 MiB L3, 64B cache lines / 128B L2 spatial prefetch pair), `rustc 1.85.1`
 - **Scope:** Subsystem interface contracts, memory layout, concurrency proof surface, and zero-alloc benchmark bar for `lob-core` and `lob-ring`. No production code in this RFC.
 
@@ -10,7 +10,7 @@
 
 ## 1. `lob-core` Interface Contract & Memory Layout
 
-`lob-core` is a deterministic, single-writer, `#![forbid(unsafe_code)]` L3 matching engine. All hot-path memory is pre-allocated at initialization.
+`lob-core` is a deterministic, single-writer, `#![forbid(unsafe_code)]` L3 matching engine. Hot-path memory is pre-warmed at initialization for zero-allocation steady-state execution, with seamless cold-path page growth when resting orders exceed pre-warmed capacity.
 
 ### 1.1 Fixed-Point Domain Types (`#[repr(transparent)]`)
 - `Price(i64)`: Signed integer ticks (`Price::INVALID = i64::MIN`). Tick scale lives in instrument metadata; no floating-point math on the hot path.
@@ -18,18 +18,26 @@
 - `OrderId(u64)` (`0` reserved as empty sentinel), `TraderId(u32)`, `Timestamp(u64)`.
 - `#[repr(u8)]` enums: `Side { Bid = 0, Ask = 1 }`, `TimeInForce { Gtc, Ioc, Fok, PostOnly }`, `StpMode { None, CancelNewest, CancelOldest, CancelBoth }`.
 
-### 1.2 Pre-Allocated Slab Arena (`OrderSlab`)
-- Backed by a fixed-capacity `Box<[OrderSlot]>` allocated at startup (`max_orders < u32::MAX` validated at construction).
-- Handle: `SlabIndex(u32)` with `SlabIndex::NONE = SlabIndex(u32::MAX)` (4 bytes, no `Option` discriminant overhead).
+### 1.2 Paged Growable Slab Arena (`OrderSlab`)
+- **Paged Chunk Storage (`#![forbid(unsafe_code)]`):**
+  - Backed by `pages: Vec<Box<[OrderSlot]>>` with power-of-two page geometry: `PAGE_SHIFT: u32 = 14`, `PAGE_SIZE: usize = 1 << PAGE_SHIFT` (`16,384` slots × 64B = **1 MiB per page**), `PAGE_MASK: usize = PAGE_SIZE - 1`.
+  - Each page is allocated directly on the heap via `vec![OrderSlot::EMPTY; PAGE_SIZE].into_boxed_slice()` (avoiding 1 MiB stack temporaries in debug builds and requiring zero `unsafe`).
+  - **Stable `u32` Indexing:** Handle `SlabIndex(u32)` with sentinel `SlabIndex::NONE = SlabIndex(u32::MAX)` (4 bytes, no `Option` discriminant overhead). Addressing uses bit operations: `page = (idx.0 as usize) >> PAGE_SHIFT` and `offset = (idx.0 as usize) & PAGE_MASK`. Appending a new page never relocates existing pages, so every `SlabIndex` remains permanently stable for the lifetime of the book.
+- **`CapacityPolicy`:**
+  - `CapacityPolicy::Growable { initial_capacity: usize }` *(default)*: Pre-warms `ceil(initial_capacity / PAGE_SIZE).max(1)` pages at startup. When `free_head == SlabIndex::NONE`, allocates and links a new 1 MiB page on demand (cold path), bounded only by the `u32::MAX` sentinel (`max_slots = (u32::MAX as usize) & !PAGE_MASK`).
+  - `CapacityPolicy::Fixed(usize)`: Pre-warms `ceil(max_orders / PAGE_SIZE)` pages at startup (`max_orders < u32::MAX` validated at construction), never allocates additional pages, and returns `Err(RejectReason::BookFull)` once `len == max_orders`.
 - **`OrderSlot` layout (`#[repr(C, align(64))]`, exact 64 bytes — 1 cache line):**
   - `order_id: OrderId` (8B) | `price: Price` (8B) | `qty: Qty` (8B) | `timestamp: Timestamp` (8B)
   - `trader_id: TraderId` (4B) | `prev: SlabIndex` (4B) | `next: SlabIndex` (4B) | `level_idx: u32` (4B, dense index or `u32::MAX` for deep fallback)
   - `side: Side` (1B) | `tif: TimeInForce` (1B) | `stp: StpMode` (1B) | `flags: u8` (1B, bit 0 = occupied) | `_pad: [u8; 12]` (12B)
   - Compile-time layout assertions:
     - `const _: () = assert!(size_of::<OrderSlot>() == 64 && align_of::<OrderSlot>() == 64);`
+    - `const _: () = assert!(PAGE_SIZE.is_power_of_two() && PAGE_SIZE == (1 << PAGE_SHIFT));`
     - `const _: () = assert!(size_of::<PriceLevel>() == 32);`
     - `const _: () = assert!(size_of::<IndexEntry>() == 16);`
-- **Intrusive Free-List:** Unoccupied slots (`flags == 0`) reuse `next: SlabIndex` to form a LIFO singly-linked free-list headed by `free_head: SlabIndex`. Using a flat struct instead of an `enum` avoids tag bloat beyond 64B and requires zero `unsafe`.
+- **Intrusive Free-List & Page Linking:**
+  - Unoccupied slots (`flags == 0`) reuse `next: SlabIndex` to form a singly-linked free-list headed by `free_head: SlabIndex`. Using a flat struct instead of an `enum` avoids tag bloat beyond 64B and requires zero `unsafe`.
+  - When a new page `p` (base index `base = p * PAGE_SIZE`, active length `page_len`, capped on the final page of `Fixed`) is allocated, its slots are chained in ascending order (`slot[i].next = SlabIndex(base + i + 1)` for `i < page_len - 1`, last slot pointing to the previous `free_head`) and `free_head` is set to `SlabIndex(base)`. Sequential allocations therefore walk forward linearly through each 1 MiB page for optimal prefetcher locality.
 
 ### 1.3 Price-Level Ladder & Intrusive FIFO Queue
 - **`PriceLevel` layout (`#[repr(C)]`, exact 32 bytes — 2 levels per cache line):**
@@ -44,8 +52,12 @@
   - Prices outside `[base_price, base_price + N)` spill into `BTreeMap<Price, PriceLevel>` (cold path).
   - Because a deep bid *above* `base_price + N - 1` or a deep ask *below* `base_price` beats the entire dense window, each side tracks an O(1) guard (`deep_better_count: u32`). BBO stays zero-`BTreeMap`-touch whenever `deep_better_count == 0` and the dense window is non-empty, and consults `BTreeMap` only when `deep_better_count > 0` or the dense window is empty. Window recentering is an explicit cold maintenance operation.
 
-### 1.4 Order-ID Lookup Table (`OrderIndex`)
-- Pre-allocated flat open-addressed table (`Box<[IndexEntry]>`, power-of-two `capacity >= 2` at <= 50% max load factor, linear probing with wrap-safe `(idx.wrapping_sub(home)) & mask` backward-shift deletion so tombstones never accumulate).
+### 1.4 Growable Order-ID Lookup Table (`OrderIndex`)
+- Flat open-addressed table (`Box<[IndexEntry]>`, power-of-two `capacity >= 2` at <= 50% max load factor, linear probing with wrap-safe `(idx.wrapping_sub(home)) & mask` backward-shift deletion so tombstones never accumulate).
+- **Pre-Warming & Coordinated Growth (No Hidden Ceiling):**
+  - Initialized to `capacity = (2 * initial_capacity).next_power_of_two().max(2)` (under `Fixed(max_orders)`, sized once to `(2 * max_orders).next_power_of_two().max(2)` and never reallocated).
+  - While active resting orders remain within pre-warmed capacity, `OrderIndex` performs **zero** heap allocations.
+  - Under `CapacityPolicy::Growable`, whenever an insert would push `len + 1 > capacity / 2` (load factor > 50%), `OrderIndex` automatically grows on the cold path: allocates a new `Box<[IndexEntry]>` of `capacity * 2` (checked against overflow), updates `mask` and `shift = 64 - new_capacity.trailing_zeros()`, and rehashes all occupied entries from the old slice.
 - `IndexEntry` (`#[repr(C)]`, 16 bytes — 4 per cache line): `{ order_id: OrderId, slot: SlabIndex, _pad: u32 }`.
 - Hash: 64-bit Fibonacci multiply-shift (`id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift`) — single `imul` + `shr`, zero SipHash overhead on internal IDs (`capacity >= 2` guarantees `shift < 64`).
 
@@ -55,7 +67,7 @@
   - Caller owns the pre-allocated event buffer (`EventSink`), avoiding per-call `Vec` allocations.
 - **Commands:** `Add(NewOrder)`, `Cancel { order_id }`, `Modify { order_id, new_price, new_qty, timestamp }`.
 - **Events:** `Accepted`, `Trade { maker_id, taker_id, price, qty, aggressor_side }`, `Canceled { order_id, remaining_qty, reason }`, `Modified { order_id, new_price, new_qty, lost_priority }`. (No `Event::Rejected` variant in `lob-core`; outer replay loggers can record `Err(RejectReason)` directly without double-handling.)
-- **`RejectReason` variants:** `InvalidOrderId`, `DuplicateOrderId`, `InvalidPrice`, `InvalidQty`, `OrderNotFound`, `BookFull`, `PostOnlyWouldCross`, `FokInsufficientLiquidity`.
+- **`RejectReason` variants:** `InvalidOrderId`, `DuplicateOrderId`, `InvalidPrice`, `InvalidQty`, `OrderNotFound`, `BookFull` *(applies only under `CapacityPolicy::Fixed` or theoretical `u32::MAX` exhaustion)*, `PostOnlyWouldCross`, `FokInsufficientLiquidity`.
 - **Time-in-Force:**
   - `GTC`: Sweep crossing levels in price-time FIFO order; rest remainder.
   - `IOC`: Sweep available crossing liquidity; cancel unfilled remainder immediately.
@@ -115,10 +127,14 @@
 
 ## 3. Zero-Alloc Benchmark Bar
 
-### 3.1 Allocation-Counting Assertion (Hard CI Gate)
-- Wrap `std::alloc::System` in a global `CountingAlloc` (`AtomicUsize` for `allocs` and `reallocs`) in integration test `tests/zero_alloc.rs` configured with `harness = false` (single-threaded so Rust's test harness cannot allocate on background threads and flake the counter).
-- After constructing `OrderBook` and `lob_ring::channel` and running a 10k-event warmup, execute 1,000,000 mixed near-touch L3 events (`Add`, `Cancel`, `Modify`, crossing `Trade`, `IOC`, `FOK`, `PostOnly`, `STP`).
-- **Assertion:** `allocs == 0 && reallocs == 0` over the entire near-touch hot-path loop. *(Scope note: deep `BTreeMap` fallback insertions allocate tree nodes on the cold path.)*
+### 3.1 Allocation-Counting & Growth CI Gates
+- **Hot-Path Zero-Alloc Gate (`tests/zero_alloc.rs`, `harness = false`):**
+  - Wrap `std::alloc::System` in a global `CountingAlloc` (`AtomicUsize` for `allocs` and `reallocs`), run single-threaded so Rust's test harness cannot allocate on background threads and flake the counter.
+  - Pre-warm `OrderBook` (above peak resting orders, verified under both `CapacityPolicy::Growable` and `CapacityPolicy::Fixed`) and `lob_ring::channel`, run a 10k-event warmup, then execute 1,000,000 mixed near-touch L3 events (`Add`, `Cancel`, `Modify`, crossing `Trade`, `IOC`, `FOK`, `PostOnly`, `STP`).
+  - **Assertion:** `allocs == 0 && reallocs == 0` over the entire near-touch hot-path loop. *(Scope note: cold-path deep `BTreeMap` insertions and cold-path growth beyond pre-warmed capacity allocate on demand.)*
+- **Seamless Growth Correctness Gate (`tests/slab_growth.rs`):**
+  - Construct `OrderBook` with `CapacityPolicy::Growable { initial_capacity: PAGE_SIZE }` (1 page = 16,384 slots) and drive resting orders past `3 * PAGE_SIZE` (> 50k concurrent resting orders), interleaving cancels, priority-preserving/priority-losing modifies, and crossing sweeps across page boundaries and multiple `OrderIndex` 2x rehashes.
+  - **Assertions:** zero `BookFull` rejects, zero lost orders, intact FIFO priority order at every price level, exact `OrderIndex` lookups, and matching BBO/level `total_qty` invariants.
 
 ### 3.2 Criterion Microbenchmarks
 - `benches/core_micro.rs`: resting `Add`, `Cancel` (head / mid / tail of FIFO), `Modify` (qty-down in-place vs. price/qty-up re-insert), crossing `Trade` (1-level and 5-level sweep), BBO lookup.
@@ -142,9 +158,11 @@
 A Level 3 (order-by-order) matching engine has to process millions of order additions, cancellations, modifications, and trades per second with predictable tail latency. If you build it with standard library containers (`HashMap`, `BTreeMap`, `VecDeque`, `Box`/`Arc`, and `Mutex`), every order bounces around random heap addresses, triggers allocator pauses, and stalls CPU cores fighting over locks. Even if average latency looks fine, p99 and p99.9 latency blow up.
 
 ### Key Design Tradeoffs & Why We Chose Them
-1. **Slab arena + `u32` indices instead of `Box`/`Arc` or raw pointers:**
-   - *Why:* We allocate one contiguous array of 64-byte order slots at startup and hand out 4-byte integer indices. Every order fits in exactly one CPU cache line, heap allocation drops to zero during trading, and intrusive doubly-linked lists work in **100% safe Rust** (no raw pointers or `Rc<RefCell<_>>` overhead).
-   - *Tradeoff:* Maximum concurrent resting orders must be sized up front, which is standard for trading engines with explicit memory budgets.
+1. **Paged growable slab arena (`u32` indices) + auto-scaling `OrderIndex` instead of a fixed-cap array or `Box`/`Arc`:**
+   - *What changed:* Instead of one fixed array that rejects orders once full, `OrderSlab` stores orders in 1 MiB pages (`16,384` × 64-byte slots per page) and defaults to `CapacityPolicy::Growable` (with optional `CapacityPolicy::Fixed` for strict memory-budget callers).
+   - *Why `u32` indices stay stable:* Each `SlabIndex` splits cleanly via bit shift and mask (`page = idx >> 14`, `offset = idx & 0x3FFF`). Appending a new page never moves existing pages, so every intrusive FIFO `prev`/`next` link and `OrderIndex` entry stays permanently valid in **100% safe Rust**.
+   - *No hidden ceiling in `OrderIndex`:* The order-ID lookup table pre-allocates to `>= 2 × initial_capacity` and automatically doubles and rehashes on the cold path if active orders ever push load factor past 50%.
+   - *Tradeoff & zero-alloc guarantee:* Every slot lookup pays one extra pointer hop through the tiny `pages` directory (only a few 8-byte pointers, which stay hot in L1 cache), and crossing pre-warmed capacity triggers a rare cold-path allocation. As long as the book is pre-warmed above peak resting orders, the `CountingAlloc` zero-alloc CI gate remains strictly green (`allocs == 0 && reallocs == 0`).
 2. **Dense near-touch price ladder + 2-level bitset + O(1) BBO deep-book guard:**
    - *Why:* Almost all market activity happens within a few hundred ticks of the best bid and ask. Storing 4,096 ticks in a flat array (128 KiB, fitting inside L2 cache) plus a tiny bitset lets the CPU find the best price in two bit-scan instructions (`lzcnt`/`tzcnt`) with zero pointer chasing. Rare deep-book orders spill into a `BTreeMap` fallback, and a single integer counter (`deep_better_count`) ensures we never return a stale BBO if the market jumps past the window edge before recentering.
    - *Tradeoff:* Slightly more bookkeeping when orders fall outside the dense window or when recentering the window.
@@ -154,4 +172,4 @@ A Level 3 (order-by-order) matching engine has to process millions of order addi
 4. **Canonical `Result` errors & strict `FOK` + `STP` pre-scan:**
    - *Why:* Returning `Err(RejectReason)` guarantees zero state mutation and zero events emitted—callers never have to guess whether a rejected order partially changed the book. For Fill-or-Kill orders, if your own resting order sits at the top of the book and your self-trade rule says "cancel incoming," the pre-scan must halt right there instead of skipping over your own order to count liquidity behind it; otherwise FOK could falsely think it can fill and end up partially filling.
 5. **Flat open-addressed order-ID table & separated throughput vs. paced latency benchmarks:**
-   - *Why:* Pre-allocated power-of-two capacity with backward-shift deletion guarantees zero mid-run resizes and no tombstone buildup, while a multiply-shift hash avoids SipHash overhead. Separating unpaced throughput from paced latency prevents per-event clock calls (~15–25 ns) from distorting 80 ns measurements and avoids measuring queue buildup instead of true ring + matching latency.
+   - *Why:* Open addressing with backward-shift deletion avoids tombstone buildup, and a multiply-shift hash avoids SipHash overhead while scaling automatically via 2x cold-path rehash when needed. Separating unpaced throughput from paced latency prevents per-event clock calls (~15–25 ns) from distorting 80 ns measurements and avoids measuring queue buildup instead of true ring + matching latency.
