@@ -1,0 +1,306 @@
+"""Arguments, errors, ITCH conversion and threading."""
+
+import struct
+import threading
+import time
+
+import pytest
+
+import lob_engine
+import reference as ref
+
+
+def test_price_invalid():
+    assert lob_engine.PRICE_INVALID == ref.PRICE_INVALID == -(2**63)
+
+
+def test_exception_hierarchy():
+    for error in (
+        lob_engine.FeedParseError,
+        lob_engine.TapeFormatError,
+        lob_engine.SimulationError,
+    ):
+        assert issubclass(error, lob_engine.LobEngineError)
+    assert lob_engine.LobEngineError.__bases__ == (Exception,)
+
+
+def test_paths_can_be_strings(tape, tmp_path):
+    assert lob_engine.replay_tape(str(tape)).event_count == 20_000
+    lob_engine.generate_synthetic_tape(str(tmp_path / "t.lob"), seed=1, count=3)
+    with pytest.raises(TypeError):
+        lob_engine.replay_tape(42)
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments"),
+    [
+        (lob_engine.extract_features, {"depth": 0}),
+        (lob_engine.extract_features, {"depth": -1}),
+        (lob_engine.extract_features, {"depth": 257}),
+        (lob_engine.extract_features, {"depth": 10**50}),
+        (lob_engine.extract_features, {"sample_interval_ns": -1}),
+        (lob_engine.extract_features, {"base_price": 2**63}),
+        (lob_engine.extract_features, {"base_price": lob_engine.PRICE_INVALID}),
+        (lob_engine.replay_tape, {"capacity": 0}),
+        (lob_engine.replay_tape, {"capacity": 2**40}),
+        (lob_engine.run_backtest, {"fill_model": "optimistic"}),
+        (lob_engine.run_backtest, {"strategy": "momentum"}),
+        (lob_engine.run_backtest, {"strategy_params": {"qty": 1}}),
+        (lob_engine.run_backtest, {"feed_latency_ns": -1}),
+        (lob_engine.run_backtest, {"order_latency_ns": 2**64}),
+        (lob_engine.run_backtest, {"seed": -1}),
+    ],
+)
+def test_invalid_arguments(tape, function, arguments):
+    with pytest.raises(ValueError):
+        function(tape, **arguments)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"qty": 0},
+        {"qty": -5},
+        {"qty": 2**63},
+        {"half_spread_ticks": -1},
+        {"max_position": -1},
+        {"spread": 1},
+        {1: 1},
+    ],
+)
+def test_invalid_strategy_params(tape, params):
+    with pytest.raises(ValueError):
+        lob_engine.run_backtest(tape, strategy="fixed_spread_mm", strategy_params=params)
+
+
+def test_wrongly_typed_arguments(tape):
+    with pytest.raises(TypeError):
+        lob_engine.extract_features(tape, depth=1.5)
+    with pytest.raises(TypeError):
+        lob_engine.run_backtest(
+            tape, strategy="fixed_spread_mm", strategy_params={"qty": "ten"}
+        )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"count": -1},
+        {"spread_ticks": 0},
+        {"target_resting": 0},
+        {"base_price": 0},
+        {"p_add": 1.5},
+        {"p_add": float("nan")},
+        {"p_add": 0, "p_cancel": 0, "p_modify": 0, "p_cross": 0},
+    ],
+)
+def test_invalid_synthetic_config(tmp_path, arguments):
+    path = tmp_path / "t.lob"
+    path.write_bytes(b"precious")
+    with pytest.raises(ValueError):
+        lob_engine.generate_synthetic_tape(path, **({"seed": 1, "count": 10} | arguments))
+    assert path.read_bytes() == b"precious"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_synthetic_tapes_are_reproducible(tmp_path):
+    paths = [tmp_path / name for name in "abc"]
+    for path, seed in zip(paths, [1, 1, 2]):
+        lob_engine.generate_synthetic_tape(path, seed=seed, count=500)
+    a, b, c = (path.read_bytes() for path in paths)
+    assert a == b != c
+
+
+def test_io_errors(tape, tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(FileNotFoundError):
+        lob_engine.replay_tape(missing)
+    with pytest.raises(FileNotFoundError):
+        lob_engine.convert_itch_to_tape(missing, tmp_path / "out")
+    with pytest.raises(FileNotFoundError):
+        lob_engine.generate_synthetic_tape(missing / "t.lob", seed=1, count=1)
+    with pytest.raises(OSError):
+        lob_engine.generate_synthetic_tape(tmp_path, seed=1, count=1)
+
+
+def test_malformed_tapes(tmp_path):
+    path = tmp_path / "bad.lob"
+    functions = [
+        lob_engine.replay_tape,
+        lob_engine.extract_features,
+        lob_engine.run_backtest,
+    ]
+    good = ref.write_tape(path, [ref.add(1, 1, ref.BID, 5, 5)]).read_bytes()
+    invalid_kind = ref.RECORD.pack(*ref.Record(1, kind=9))
+    for data in [b"", good[:63], b"X" + good[1:], good[:-1], good[:64] + invalid_kind]:
+        path.write_bytes(data)
+        for function in functions:
+            with pytest.raises(lob_engine.TapeFormatError):
+                function(path)
+
+
+def test_simulation_errors(tmp_path):
+    late = ref.write_tape(tmp_path / "late.lob", [ref.add(2**63, 1, ref.BID, 5, 5)])
+    with pytest.raises(lob_engine.SimulationError, match="63 bits"):
+        lob_engine.replay_tape(late)
+    gap = [ref.add(0, 1, ref.BID, 5, 5), ref.add(2**40, 2, ref.BID, 5, 5)]
+    with pytest.raises(lob_engine.SimulationError, match="rows"):
+        lob_engine.extract_features(
+            ref.write_tape(tmp_path / "gap.lob", gap), sample_interval_ns=1
+        )
+
+
+def test_extreme_values_do_not_crash(tmp_path):
+    top = 2**63 - 1
+    records = [
+        ref.add(0, 1, ref.BID, -top, 2**64 - 1),
+        ref.add(1, 2, ref.ASK, top, 2**64 - 1),
+        ref.add(2, 3, ref.BID, -top, 1),  # Would overflow its level.
+        ref.add(top, 4, ref.BID, 0, 1),
+    ]
+    path = ref.write_tape(tmp_path / "t.lob", records)
+    assert lob_engine.replay_tape(path).rejected_commands == 1
+    assert len(lob_engine.extract_features(path)) == 3
+    result = lob_engine.run_backtest(
+        path,
+        strategy="fixed_spread_mm",
+        strategy_params={"qty": top, "max_position": top, "half_spread_ticks": top},
+        order_latency_ns=2**64 - 1,
+    )
+    assert result.event_count == 4
+
+
+# --- ITCH conversion ---------------------------------------------------------
+
+
+def itch(ts, msg_type, layout, *fields, locate=7):
+    head = struct.pack(">cHH", msg_type, locate, 0) + ts.to_bytes(6, "big")
+    payload = head + struct.pack(">" + layout, *fields)
+    return struct.pack(">H", len(payload)) + payload
+
+
+def session():
+    directory = b"ACME    ".ljust(28, b" ")
+    return b"".join(
+        [
+            itch(1, b"S", "c", b"O"),
+            itch(2, b"R", "28s", directory),
+            itch(3, b"A", "QcI8sI", 1, b"B", 30, b"ACME    ", 9_900),
+            itch(4, b"A", "QcI8sI", 2, b"S", 40, b"ACME    ", 10_200),
+            itch(5, b"A", "QcI8sI", 9, b"S", 40, b"OTHER   ", 10_100, locate=8),
+            itch(6, b"F", "QcI8sI4s", 3, b"B", 25, b"ACME    ", 9_900, b"MPID"),
+            itch(7, b"X", "QI", 1, 10),
+            itch(8, b"E", "QIQ", 1, 20, 500),
+            itch(9, b"E", "QIQ", 3, 15, 501),
+            itch(10, b"U", "QQII", 2, 4, 35, 10_300),
+            itch(11, b"C", "QIQcI", 4, 5, 502, b"Y", 10_250),
+            itch(12, b"D", "Q", 3),
+            itch(13, b"D", "Q", 77),
+        ]
+    )
+
+
+def test_convert_and_backtest_itch(tmp_path):
+    source, path = tmp_path / "day.itch", tmp_path / "day.lob"
+    source.write_bytes(session())
+    stats = lob_engine.convert_itch_to_tape(source, path, symbol="ACME", tick_divisor=50)
+    assert (stats.messages, stats.filtered, stats.unknown_order_ref) == (13, 1, 1)
+    assert (stats.directory_matches, stats.trade_marks) == (1, 3)
+
+    features = lob_engine.extract_features(path, depth=1)
+    assert features.to_pyarrow().schema.metadata[b"symbol"] == b"ACME"
+    assert features.to_pyarrow().schema.metadata[b"tick_size"] == b"0.005"
+    # A bid of 198 and an ask of 204, then 206 after the replacement.
+    assert features.as_numpy()["ask_px"].max() == 206
+
+    trades = lob_engine.replay_tape(path).to_pyarrow()
+    assert trades["price"].to_pylist() == [198, 198, 205]
+    assert trades["taker_order_id"].null_count == 3
+
+    # Our bid at 198 arrives at t=4 behind order 1. The execution of 20 at t=8
+    # uses up order 1, the one of 15 at t=9 reaches us. At t=10 we move our ask to
+    # 205, ahead of the replacement at 206, of which 5 are executed at t=11.
+    params = {"half_spread_ticks": 3, "qty": 10}
+    result = lob_engine.run_backtest(
+        path, strategy="fixed_spread_mm", strategy_params=params
+    )
+    want = ref.Backtest(
+        ref.read_tape(path), ref.MarketMaker(**params), 0, 0, "exact_l3_fifo"
+    ).run()
+    rows = result.to_pyarrow().to_pylist()
+    assert [tuple(row.values()) for row in rows] == want.log
+    fills = [r for r in rows if r["kind"] == lob_engine.EventKind.FILL]
+    trades = [(f["timestamp_ns"], f["price"], f["qty"]) for f in fills]
+    assert trades == [(9, 198, 10), (11, 205, 5)]
+    assert {f["liquidity"] for f in fills} == {lob_engine.Liquidity.MAKER}
+    assert fills[0]["side"] == lob_engine.Side.BID
+
+
+def test_convert_errors(tmp_path):
+    source, path = tmp_path / "day.itch", tmp_path / "day.lob"
+    source.write_bytes(session()[:-3])
+    path.write_bytes(b"precious")
+    with pytest.raises(lob_engine.FeedParseError, match="at byte"):
+        lob_engine.convert_itch_to_tape(source, path)
+    assert path.read_bytes() == b"precious"
+    assert sorted(tmp_path.iterdir()) == [source, path]
+    for arguments in ({"tick_divisor": 0}, {"tick_divisor": 2**32}, {"symbol": "TOO LONG"}):
+        with pytest.raises(ValueError):
+            lob_engine.convert_itch_to_tape(source, path, **arguments)
+
+
+def test_reject_codes(tmp_path):
+    """One rejected quote: its price locks the bid when it arrives."""
+    records = [
+        ref.add(10, 1, ref.BID, 99, 10),
+        ref.add(20, 2, ref.ASK, 103, 10),
+        ref.add(25, 3, ref.BID, 102, 10),
+        ref.add(90, 4, ref.BID, 50, 10),
+    ]
+    path = ref.write_tape(tmp_path / "t.lob", records)
+    result = lob_engine.run_backtest(path, strategy="fixed_spread_mm", order_latency_ns=10)
+    rows = result.to_pyarrow().to_pylist()
+    rejected = [r for r in rows if r["kind"] == lob_engine.EventKind.REJECTED]
+    assert rejected[0]["reject_reason"] == lob_engine.RejectReason.POST_ONLY_WOULD_CROSS
+    assert (rejected[0]["timestamp_ns"], rejected[0]["price"]) == (30, 102)
+    assert result.reject_count == len(rejected)
+
+
+# --- Threads -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["replay_tape", "extract_features", "run_backtest"])
+def test_gil_is_released(tmp_path, name):
+    """A Python thread keeps running while the native code does."""
+    path, count = tmp_path / "t.lob", 400_000
+    function = getattr(lob_engine, name)
+    while True:
+        lob_engine.generate_synthetic_tape(path, seed=1, count=count)
+        if function(path).elapsed_ns >= 50_000_000:
+            break
+        count *= 2
+
+    ticks, stop = [], threading.Event()
+
+    def tick():
+        while not stop.is_set():
+            ticks.append(time.perf_counter_ns())
+            time.sleep(0.0005)
+
+    thread = threading.Thread(target=tick)
+    thread.start()
+    try:
+        while not ticks:
+            time.sleep(0.001)
+        start = time.perf_counter_ns()
+        function(path)
+        end = time.perf_counter_ns()
+    finally:
+        stop.set()
+        thread.join()
+    # With the GIL held there could be no tick in the middle of the call at all,
+    # so a handful is proof enough even on a busy machine.
+    margin = (end - start) // 5
+    during = [t for t in ticks if start + margin < t < end - margin]
+    print(f"\n{name}: {len(during)} ticks inside {(end - start) / 1e6:.0f} ms")
+    assert len(during) >= 5

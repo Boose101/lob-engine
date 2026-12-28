@@ -1,6 +1,6 @@
 [package]
 name = "lob-sim"
-description = "Simulation driver for lob-engine (placeholder)"
+description = "Event-time backtester and microstructure features for lob-engine"
 edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
@@ -8,4 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-schema.workspace = true
 lob-core.workspace = true
+lob-feed.workspace = true
+
+# Owns `main`, so that no libtest thread can allocate behind its back.
+[[test]]
+name = "zero_alloc"
+harness = false

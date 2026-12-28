@@ -2,18 +2,17 @@
 
 Limit order book engine with a Rust core and Python research tooling.
 
-**Status: Phase 1 baseline.** This is a compiling skeleton. The L3 order book
-(`lob-core`) and SPSC ring buffer (`lob-ring`) are not implemented; both await
-approval of RFC 0001 (`docs/rfcs/0001-phase1-core-and-ring.md`).
+The design is documented in `docs/rfcs`: RFC 0001 covers the order book and the
+ring buffer, RFC 0002 the feeds, the simulator and the Python bindings.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `crates/lob-core` | Domain types (`Price`, `Qty`, `OrderId`, `Side`); later the order book |
-| `crates/lob-ring` | SPSC ring buffer (placeholder) |
-| `crates/lob-feed` | Synthetic L3 and NASDAQ ITCH 5.0 replay (placeholder) |
-| `crates/lob-sim` | Simulation driver (placeholder) |
+| `crates/lob-core` | Domain types and the L3 order book |
+| `crates/lob-ring` | SPSC ring buffer |
+| `crates/lob-feed` | NASDAQ ITCH 5.0 parser, `.lob` tapes and synthetic L3 flow |
+| `crates/lob-sim` | Event-time backtester, queue-position fills and features |
 | `crates/lob-bench` | Criterion and HdrHistogram benchmarks |
 | `crates/lob-py` | PyO3 bindings, built as `lob_engine._core` |
 | `python/lob_engine` | Python package (`alpha`, `eval`) |
@@ -27,7 +26,35 @@ cargo test --workspace
 cargo bench --package lob-bench --bench baseline
 
 uv sync          # builds the extension and installs dev dependencies
+uv run maturin develop --release   # rebuilds it after changes to Rust code
 uv run pytest
+uv run mypy python/lob_engine
+```
+
+Throughput of the simulator, against the floors of RFC 0002:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p lob-bench --bin sim_bench
+```
+
+## Python
+
+```python
+import lob_engine as le
+
+le.generate_synthetic_tape("demo.lob", seed=1, count=1_000_000, spread_ticks=4)
+features = le.extract_features("demo.lob", depth=5)
+features.as_numpy()["ofi"]      # read-only array of shape (rows, 5), not copied
+features.to_polars()            # or to_pyarrow(), or pyarrow.table(features)
+
+run = le.run_backtest(
+    "demo.lob",
+    strategy="fixed_spread_mm",
+    strategy_params={"half_spread_ticks": 1, "qty": 10},
+    feed_latency_ns=5_000,
+    order_latency_ns=5_000,
+)
+run.final_pnl_ticks, run.fill_count
 ```
 
 Plain `cargo` builds do not need Python: the PyO3 bindings in `lob-py` are

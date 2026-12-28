@@ -26,10 +26,17 @@ lob-bench = { path = "crates/lob-bench" }
 lob-py = { path = "crates/lob-py" }
 
 # External crates
+# pyo3, numpy, pyo3-arrow and the arrow crates only work together in matching
+# versions: pyo3-arrow 0.11 pins the other three. Bump them as a group.
+arrow-array = { version = "56", default-features = false }
+arrow-buffer = "56"
+arrow-schema = "56"
 criterion = "0.5"
 hdrhistogram = "7"
 proptest = "1"
-pyo3 = "0.22"
+numpy = "0.25"
+pyo3 = "0.25"
+pyo3-arrow = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [profile.release]

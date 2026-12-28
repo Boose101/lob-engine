@@ -15,12 +15,18 @@ bench = false
 name = "replay_bench"
 bench = false
 
+[[bin]]
+name = "sim_bench"
+bench = false
+
 [dependencies]
 # Not a dev-dependency: `src/bin/replay_bench.rs` pins its threads too.
 core_affinity = "0.8"
 hdrhistogram.workspace = true
 lob-core.workspace = true
+lob-feed.workspace = true
 lob-ring.workspace = true
+lob-sim.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

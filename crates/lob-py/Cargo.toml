@@ -12,10 +12,28 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Enabled by maturin (see pyproject.toml); also switches on the optional `pyo3`
-# dependency. Off by default, so `cargo test --workspace` neither needs nor
-# links Python.
-extension-module = ["pyo3/extension-module"]
+# Enabled by maturin (see pyproject.toml); the only switch that compiles the
+# bindings and pulls in what they need. Off by default, so `cargo test
+# --workspace` neither needs nor links Python.
+extension-module = [
+    "pyo3/extension-module",
+    "dep:arrow-array",
+    "dep:arrow-schema",
+    "dep:lob-core",
+    "dep:lob-feed",
+    "dep:lob-sim",
+    "dep:memmap2",
+    "dep:numpy",
+    "dep:pyo3-arrow",
+]
 
 [dependencies]
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+lob-core = { workspace = true, optional = true }
+lob-feed = { workspace = true, optional = true }
+lob-sim = { workspace = true, optional = true }
+memmap2 = { version = "0.9", optional = true }
+numpy = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
+pyo3-arrow = { workspace = true, optional = true }
