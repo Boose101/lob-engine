@@ -1,42 +1,60 @@
-//! Core domain types shared by every `lob-engine` crate.
+//! Deterministic L3 limit order book and the domain types shared by every
+//! `lob-engine` crate.
 //!
-//! Phase 1 baseline: value types only. The L3 order book and its matching
-//! logic are deliberately absent until RFC 0001
-//! (`docs/rfcs/0001-phase1-core-and-ring.md`) is approved.
+//! [`OrderBook::process`] applies one [`Command`] at a time and reports
+//! [`Event`]s to a caller-owned [`EventSink`]. The design is specified in
+//! RFC 0001 (`docs/rfcs/0001-phase1-core-and-ring.md`, section 1).
+//!
+//! ```
+//! use lob_core::*;
+//!
+//! let order = |id, side, price, qty| {
+//!     Command::Add(NewOrder {
+//!         order_id: OrderId(id),
+//!         trader_id: TraderId(id as u32),
+//!         side,
+//!         price: Price(price),
+//!         qty: Qty(qty),
+//!         tif: TimeInForce::Gtc,
+//!         stp: StpMode::None,
+//!         timestamp: Timestamp(0),
+//!     })
+//! };
+//! let mut book = OrderBook::new();
+//! let mut events = Vec::new();
+//! book.process(order(1, Side::Ask, 100, 5), &mut events)?;
+//! book.process(order(2, Side::Bid, 101, 8), &mut events)?;
+//! assert_eq!(
+//!     events[2],
+//!     Event::Trade {
+//!         maker_id: OrderId(1),
+//!         taker_id: OrderId(2),
+//!         price: Price(100),
+//!         qty: Qty(5),
+//!         aggressor_side: Side::Bid,
+//!     }
+//! );
+//! assert_eq!(book.best_bid(), Some(Price(101)));
+//! # Ok::<(), RejectReason>(())
+//! ```
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-use serde::{Deserialize, Serialize};
+mod api;
+mod book;
+mod index;
+mod ladder;
+mod slab;
+mod types;
 
-/// Signed price, expressed as an integer so comparisons are exact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Price(pub i64);
-
-/// Unsigned order quantity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Qty(pub u64);
-
-/// Identifier of an individual (L3) order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct OrderId(pub u64);
-
-/// Side of the book an order rests on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Side {
-    Bid,
-    Ask,
-}
-
-impl Side {
-    /// Returns the other side of the book.
-    #[must_use]
-    pub const fn opposite(self) -> Self {
-        match self {
-            Self::Bid => Self::Ask,
-            Self::Ask => Self::Bid,
-        }
-    }
-}
+pub use api::{
+    CancelReason, CapacityError, CapacityPolicy, Command, Event, EventSink, NewOrder, RejectReason,
+};
+pub use book::{L2Level, OrderBook};
+pub use ladder::LADDER_TICKS;
+pub use slab::PAGE_SIZE;
+pub use types::{OrderId, Price, Qty, Side, StpMode, TimeInForce, Timestamp, TraderId};
 
 #[cfg(test)]
 mod tests {
@@ -50,6 +68,15 @@ mod tests {
         assert_ne!(OrderId(1), OrderId(2));
         assert_eq!(Side::Bid.opposite(), Side::Ask);
         assert_eq!(Side::Ask.opposite(), Side::Bid);
+        assert_eq!((Side::Bid as u8, Side::Ask as u8), (0, 1));
+    }
+
+    #[test]
+    fn public_types_support_serde() {
+        fn check<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+        check::<(Price, Qty, OrderId, TraderId, Timestamp)>();
+        check::<(Side, TimeInForce, StpMode)>();
+        check::<(Command, Event, RejectReason, L2Level)>();
     }
 
     proptest! {
