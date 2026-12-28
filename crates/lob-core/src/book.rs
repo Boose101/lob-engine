@@ -479,6 +479,26 @@ impl OrderBook {
         levels
     }
 
+    /// Writes the best levels of one side to the front of `out`, best first,
+    /// and returns how many were written. Never allocates.
+    ///
+    /// Equivalent to [`l2_snapshot`](Self::l2_snapshot) with a depth of
+    /// `out.len()`. If the side has fewer levels than that, the rest of `out`
+    /// is left untouched.
+    #[must_use = "only the returned number of leading elements is meaningful"]
+    pub fn l2_snapshot_into(&self, side: Side, out: &mut [L2Level]) -> usize {
+        let mut written = 0;
+        let _ = self.sides[side as usize].try_for_each_level(|level| {
+            let Some(slot) = out.get_mut(written) else {
+                return ControlFlow::Break(());
+            };
+            *slot = L2Level::from(level);
+            written += 1;
+            ControlFlow::Continue(())
+        });
+        written
+    }
+
     /// The resting order with this id; `qty` is its open quantity.
     #[must_use]
     pub fn order(&self, order_id: OrderId) -> Option<NewOrder> {
@@ -599,5 +619,131 @@ mod review_regression_tests {
         );
         assert!(events.is_empty());
         assert_eq!(book.index.table_len(), initial_index_cap);
+    }
+}
+
+#[cfg(test)]
+mod l2_snapshot_into_tests {
+    use super::*;
+    use crate::{TraderId, LADDER_TICKS};
+
+    const STALE: L2Level = L2Level {
+        price: Price::INVALID,
+        qty: Qty(u64::MAX),
+        order_count: u32::MAX,
+    };
+
+    /// A book based at 0 with one order per `(side, price, qty)`.
+    fn book(orders: &[(Side, i64, u64)]) -> OrderBook {
+        let mut book = OrderBook::new();
+        for (id, &(side, price, qty)) in (1..).zip(orders) {
+            let order = NewOrder {
+                order_id: OrderId(id),
+                trader_id: TraderId(1),
+                side,
+                price: Price(price),
+                qty: Qty(qty),
+                tif: TimeInForce::PostOnly,
+                stp: StpMode::None,
+                timestamp: Timestamp(id),
+            };
+            book.process(Command::Add(order), &mut Vec::new()).unwrap();
+        }
+        book.check();
+        book
+    }
+
+    /// Compares both sides with `l2_snapshot` for one buffer length.
+    fn assert_parity(book: &OrderBook, len: usize) {
+        for side in [Side::Bid, Side::Ask] {
+            let expected = book.l2_snapshot(side, len);
+            let mut out = vec![STALE; len];
+            let written = book.l2_snapshot_into(side, &mut out);
+            assert_eq!(out[..written], expected, "{side:?}, len {len}");
+            assert!(out[written..].iter().all(|level| *level == STALE));
+        }
+    }
+
+    fn three_levels_a_side() -> OrderBook {
+        book(&[
+            (Side::Bid, 99, 5),
+            (Side::Bid, 97, 7),
+            (Side::Bid, 99, 6),
+            (Side::Bid, 20, 1),
+            (Side::Ask, 101, 2),
+            (Side::Ask, 300, 3),
+            (Side::Ask, 102, 4),
+            (Side::Ask, 102, 9),
+        ])
+    }
+
+    #[test]
+    fn empty_book_writes_nothing() {
+        let book = OrderBook::new();
+        assert_eq!(book.l2_snapshot_into(Side::Bid, &mut [STALE; 4]), 0);
+        assert_parity(&book, 4);
+        assert_parity(&book, 0);
+    }
+
+    #[test]
+    fn fewer_levels_than_the_buffer() {
+        let book = three_levels_a_side();
+        assert_eq!(book.l2_snapshot_into(Side::Bid, &mut [STALE; 8]), 3);
+        assert_parity(&book, 8);
+    }
+
+    #[test]
+    fn exact_fit() {
+        let book = three_levels_a_side();
+        let mut out = [STALE; 3];
+        assert_eq!(book.l2_snapshot_into(Side::Bid, &mut out), 3);
+        let level = |price, qty, order_count| L2Level {
+            price: Price(price),
+            qty: Qty(qty),
+            order_count,
+        };
+        assert_eq!(out, [level(99, 11, 2), level(97, 7, 1), level(20, 1, 1)]);
+        assert_parity(&book, 3);
+    }
+
+    #[test]
+    fn zero_length_buffer() {
+        let book = three_levels_a_side();
+        assert_eq!(book.l2_snapshot_into(Side::Ask, &mut []), 0);
+        assert_parity(&book, 0);
+    }
+
+    #[test]
+    fn truncates_to_the_buffer() {
+        let book = three_levels_a_side();
+        assert_eq!(book.l2_snapshot_into(Side::Ask, &mut [STALE; 2]), 2);
+        assert_parity(&book, 1);
+        assert_parity(&book, 2);
+    }
+
+    #[test]
+    fn dense_and_deep_levels_on_both_sides() {
+        let top = LADDER_TICKS as i64;
+        // Deep bids below the window, deep asks above it.
+        let mut straddling = book(&[
+            (Side::Bid, 10, 1),
+            (Side::Bid, 5, 2),
+            (Side::Bid, -1, 3),
+            (Side::Bid, -500, 4),
+            (Side::Ask, 11, 5),
+            (Side::Ask, top - 1, 6),
+            (Side::Ask, top, 7),
+            (Side::Ask, top + 900, 8),
+        ]);
+        for len in 0..=6 {
+            assert_parity(&straddling, len);
+        }
+        // Moving the window makes deep levels the best ones on either side.
+        for base in [-top, -500, 6, 11, top, 10 * top] {
+            straddling.recenter(Price(base));
+            for len in 0..=6 {
+                assert_parity(&straddling, len);
+            }
+        }
     }
 }

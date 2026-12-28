@@ -1,6 +1,6 @@
 [package]
 name = "lob-feed"
-description = "Market data feeds for lob-engine (placeholder)"
+description = "Market data feeds for lob-engine: ITCH 5.0, .lob tapes and synthetic flow"
 edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,8 @@ publish.workspace = true
 
 [dependencies]
 lob-core.workspace = true
+lob-ring.workspace = true
+memmap2 = "0.9"
+
+[dev-dependencies]
+proptest.workspace = true

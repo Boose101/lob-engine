@@ -1,43 +1,59 @@
-//! Placeholder for market data feeds.
+//! Market data feeds for the order book in `lob-core` (RFC 0002, section 1).
 //!
-//! Planned sources are a synthetic L3 generator and NASDAQ TotalView-ITCH 5.0
-//! replay. Neither generation nor parsing is implemented yet.
+//! * [`itch`]: zero-copy NASDAQ TotalView-ITCH 5.0 parser, and the stateful
+//!   [`ItchNormalizer`] that turns it into book commands.
+//! * [`tape`]: the `.lob` binary tape, a header plus fixed 48-byte records that
+//!   replay without any state.
+//! * [`MmapTapeReader`]: memory-mapped access to a tape file.
+//! * [`SyntheticFeed`]: seeded, reproducible L3 order flow.
+//!
+//! [`convert_itch_to_tape`] ties the first two together.
+//!
+//! ```
+//! use lob_core::OrderBook;
+//! use lob_feed::{SyntheticConfig, SyntheticFeed, TapeEvent, TapeMeta, TapeView, TapeWriter};
+//! use std::io::Cursor;
+//!
+//! let config = SyntheticConfig { seed: 7, count: 1_000, ..SyntheticConfig::default() };
+//! let meta = TapeMeta { seed: config.seed, ..TapeMeta::default() };
+//! let mut writer = TapeWriter::new(Cursor::new(Vec::new()), meta)?;
+//! for record in SyntheticFeed::new(config)? {
+//!     writer.write_record(&record)?;
+//! }
+//! let bytes = writer.finish()?.into_inner();
+//!
+//! let mut book = OrderBook::new();
+//! let mut events = Vec::new();
+//! for event in TapeView::from_bytes(&bytes)?.iter() {
+//!     if let TapeEvent::Command { command, .. } = event? {
+//!         book.process(command, &mut events)?;
+//!     }
+//! }
+//! assert!(book.order_count() > 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
-#![forbid(unsafe_code)]
+// The only exception is the mapping call in `mmap`.
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
 
-use lob_core::{OrderId, Price, Qty, Side};
+mod bytes;
+mod convert;
+mod feeder;
+pub mod itch;
+#[allow(unsafe_code)]
+mod mmap;
+mod normalize;
+mod synthetic;
+pub mod tape;
 
-/// Planned origin of a feed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedSource {
-    /// Generated L3 order flow.
-    SyntheticL3,
-    /// Replay of a recorded NASDAQ ITCH 5.0 session.
-    Itch50Replay,
-}
-
-/// Placeholder L3 "add order" record; the full event model is still to come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AddOrder {
-    pub id: OrderId,
-    pub side: Side,
-    pub price: Price,
-    pub qty: Qty,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smoke_feed_types() {
-        let order = AddOrder {
-            id: OrderId(1),
-            side: Side::Bid,
-            price: Price(10_000),
-            qty: Qty(5),
-        };
-        assert_eq!(order.side.opposite(), Side::Ask);
-        assert_ne!(FeedSource::SyntheticL3, FeedSource::Itch50Replay);
-    }
-}
+pub use convert::{convert_itch_to_tape, ConvertError};
+pub use feeder::TapeFeeder;
+pub use itch::{Frames, ItchBody, ItchMessage, ParseError, Symbol, SystemEventCode};
+pub use mmap::MmapTapeReader;
+pub use normalize::{ItchConfig, ItchNormalizer, Normalized, ParseStats, SymbolFilter};
+pub use synthetic::{SyntheticConfig, SyntheticConfigError, SyntheticFeed};
+pub use tape::{
+    LobRecord, TapeError, TapeEvent, TapeHeader, TapeIter, TapeMeta, TapeView, TapeWriter,
+    TradeMark,
+};
