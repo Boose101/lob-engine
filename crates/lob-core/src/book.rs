@@ -1,0 +1,558 @@
+//! The matching engine (RFC 0001 §1.5).
+
+use std::fmt;
+use std::ops::ControlFlow;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{
+    CancelReason, CapacityError, CapacityPolicy, Command, Event, EventSink, NewOrder, RejectReason,
+};
+use crate::index::OrderIndex;
+use crate::ladder::{BookSide, PriceLevel};
+use crate::slab::{OrderSlab, SlabIndex};
+use crate::types::{OrderId, Price, Qty, Side, StpMode, TimeInForce, Timestamp};
+
+#[cfg(test)]
+mod model_tests;
+
+/// Aggregated view of one price level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct L2Level {
+    /// Price of the level.
+    pub price: Price,
+    /// Sum of the open quantities resting there.
+    pub qty: Qty,
+    /// Number of orders resting there.
+    pub order_count: u32,
+}
+
+impl From<&PriceLevel> for L2Level {
+    fn from(level: &PriceLevel) -> Self {
+        Self {
+            price: level.price,
+            qty: level.total_qty,
+            order_count: level.order_count,
+        }
+    }
+}
+
+/// Deterministic, single-writer, price-time priority limit order book.
+///
+/// Prices in the [`LADDER_TICKS`](crate::LADDER_TICKS) ticks starting at
+/// [`base_price`](Self::base_price) are served from a dense ladder. All other
+/// prices work identically but go through an ordered map that may allocate, so
+/// anchor the window around the market with
+/// [`with_base_price`](Self::with_base_price) or [`recenter`](Self::recenter).
+/// The book never moves the window by itself.
+pub struct OrderBook {
+    /// Indexed by `Side as usize`.
+    sides: [BookSide; 2],
+    slab: OrderSlab,
+    index: OrderIndex,
+}
+
+/// What [`OrderBook::sweep`] left of the incoming order.
+struct Sweep {
+    remaining: u64,
+    /// Self-trade prevention requires canceling the remainder.
+    stopped_by_stp: bool,
+}
+
+impl OrderBook {
+    /// Creates a growable book with one pre-warmed page and base price 0.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity_policy(CapacityPolicy::default()).expect("default capacity is valid")
+    }
+
+    /// Creates a book with base price 0.
+    ///
+    /// # Errors
+    /// [`CapacityError`] if the policy is `Fixed(0)` or asks for more orders
+    /// than can be addressed.
+    pub fn with_capacity_policy(policy: CapacityPolicy) -> Result<Self, CapacityError> {
+        Self::with_base_price(policy, Price(0))
+    }
+
+    /// Creates a book whose dense window starts at `base_price`.
+    ///
+    /// # Errors
+    /// As for [`with_capacity_policy`](Self::with_capacity_policy).
+    pub fn with_base_price(
+        policy: CapacityPolicy,
+        base_price: Price,
+    ) -> Result<Self, CapacityError> {
+        Ok(Self {
+            slab: OrderSlab::new(policy)?,
+            index: OrderIndex::new(policy)?,
+            sides: [Side::Bid, Side::Ask].map(|side| BookSide::new(side, base_price)),
+        })
+    }
+
+    /// Applies one command, reporting its effects to `sink` as they happen.
+    ///
+    /// # Add
+    ///
+    /// Emits `Accepted`, then a `Trade` per fill, then `Canceled` if a
+    /// remainder is discarded. A remainder that rests emits nothing further.
+    ///
+    /// * `Gtc` matches every crossing level in price-time order and rests the
+    ///   remainder.
+    /// * `Ioc` cancels the remainder ([`CancelReason::IocRemainder`]).
+    /// * `Fok` is rejected unless it can fill completely. Under `CancelNewest`
+    ///   and `CancelBoth` only liquidity ahead of the trader's own first order
+    ///   counts; under `CancelOldest` own orders are skipped, and those reached
+    ///   before the fill completes are canceled.
+    /// * `PostOnly` is rejected if its price crosses or locks the opposite best,
+    ///   whoever owns the orders there.
+    ///
+    /// # Cancel
+    ///
+    /// Emits `Canceled` with [`CancelReason::User`].
+    ///
+    /// # Modify
+    ///
+    /// `new_qty` replaces the *open* quantity. Emits `Modified` first.
+    ///
+    /// * Same price, same or lower quantity: applied in place. Queue position
+    ///   and stored timestamp are kept.
+    /// * Higher quantity or different price: priority is lost and the new
+    ///   timestamp is stored. A `PostOnly` order whose new price would cross or
+    ///   lock is rejected and stays as it was. Otherwise the order leaves its
+    ///   queue and behaves like an incoming order with its stored `StpMode`: it
+    ///   matches if it crosses, and the remainder joins the tail of the target
+    ///   level. (Only `Gtc` and `PostOnly` orders ever rest, so a remainder is
+    ///   discarded only by self-trade prevention.)
+    ///
+    /// # Self-trade prevention
+    ///
+    /// When the incoming order meets a maker of the same trader, no `Trade` is
+    /// emitted for the pair. Each canceled order yields one `Canceled` with
+    /// [`CancelReason::SelfTrade`]: the maker first, then the incoming
+    /// remainder. Own orders behind the point where the incoming order is
+    /// filled are not touched.
+    ///
+    /// # Errors
+    ///
+    /// On `Err` the book is unchanged and nothing was emitted. Checks run in
+    /// this order: id `0`, price, quantity, then duplicate or unknown id, then
+    /// `PostOnlyWouldCross` or `FokInsufficientLiquidity`, then `InvalidQty` if
+    /// a level's total quantity would overflow `u64`, then `BookFull`. The last
+    /// two apply only to orders that would rest: a full book still accepts
+    /// orders that take liquidity.
+    pub fn process(&mut self, cmd: Command, sink: &mut impl EventSink) -> Result<(), RejectReason> {
+        match cmd {
+            Command::Add(order) => self.add(&order, sink),
+            Command::Cancel { order_id } => self.cancel(order_id, sink),
+            Command::Modify {
+                order_id,
+                new_price,
+                new_qty,
+                timestamp,
+            } => self.modify(order_id, new_price, new_qty, timestamp, sink),
+        }
+    }
+
+    fn add(&mut self, order: &NewOrder, sink: &mut impl EventSink) -> Result<(), RejectReason> {
+        validate(order.order_id, order.price, order.qty)?;
+        if self.index.get(order.order_id).is_some() {
+            return Err(RejectReason::DuplicateOrderId);
+        }
+        let crosses = self.crosses(order.side, order.price);
+        match order.tif {
+            TimeInForce::PostOnly if crosses => return Err(RejectReason::PostOnlyWouldCross),
+            TimeInForce::Fok if !self.can_fill(order) => {
+                return Err(RejectReason::FokInsufficientLiquidity)
+            }
+            // Room is needed only if nothing crosses. An order that crosses
+            // rests a remainder only after emptying every crossing level, which
+            // frees at least one slot and index entry; and since the book was
+            // not crossed, its own side has no level at that price to overflow.
+            TimeInForce::Gtc | TimeInForce::PostOnly if !crosses => {
+                self.check_level_total(order.side, order.price, 0, order.qty)?;
+                if !(self.index.reserve_one() && self.slab.reserve_one()) {
+                    return Err(RejectReason::BookFull);
+                }
+            }
+            _ => {}
+        }
+
+        // Nothing below can fail.
+        sink.on_event(Event::Accepted {
+            order_id: order.order_id,
+        });
+        let sweep = self.sweep(order, sink);
+        if sweep.remaining == 0 {
+            return Ok(());
+        }
+        if sweep.stopped_by_stp || order.tif == TimeInForce::Ioc {
+            sink.on_event(Event::Canceled {
+                order_id: order.order_id,
+                remaining_qty: Qty(sweep.remaining),
+                reason: if sweep.stopped_by_stp {
+                    CancelReason::SelfTrade
+                } else {
+                    CancelReason::IocRemainder
+                },
+            });
+            return Ok(());
+        }
+        let idx = self.slab.insert(&NewOrder {
+            qty: Qty(sweep.remaining),
+            ..*order
+        });
+        self.index.insert(order.order_id, idx);
+        self.sides[order.side as usize].push_back(&mut self.slab, idx);
+        Ok(())
+    }
+
+    fn cancel(&mut self, id: OrderId, sink: &mut impl EventSink) -> Result<(), RejectReason> {
+        if id.0 == 0 {
+            return Err(RejectReason::InvalidOrderId);
+        }
+        let idx = self.index.get(id).ok_or(RejectReason::OrderNotFound)?;
+        self.cancel_resting(idx, CancelReason::User, sink);
+        Ok(())
+    }
+
+    fn modify(
+        &mut self,
+        order_id: OrderId,
+        new_price: Price,
+        new_qty: Qty,
+        timestamp: Timestamp,
+        sink: &mut impl EventSink,
+    ) -> Result<(), RejectReason> {
+        validate(order_id, new_price, new_qty)?;
+        let idx = self
+            .index
+            .get(order_id)
+            .ok_or(RejectReason::OrderNotFound)?;
+        let old = self.slab.get(idx).to_order();
+        let modified = |lost_priority| Event::Modified {
+            order_id,
+            new_price,
+            new_qty,
+            lost_priority,
+        };
+
+        if new_price == old.price && new_qty <= old.qty {
+            if new_qty < old.qty {
+                let by = old.qty.0 - new_qty.0;
+                self.sides[old.side as usize].reduce(&mut self.slab, idx, by);
+            }
+            sink.on_event(modified(false));
+            return Ok(());
+        }
+
+        if !self.crosses(old.side, new_price) {
+            let leaving = if new_price == old.price { old.qty.0 } else { 0 };
+            self.check_level_total(old.side, new_price, leaving, new_qty)?;
+        } else if old.tif == TimeInForce::PostOnly {
+            return Err(RejectReason::PostOnlyWouldCross);
+        }
+
+        // Nothing below can fail: the order keeps its slot and index entry.
+        sink.on_event(modified(true));
+        let side = old.side as usize;
+        self.sides[side].unlink(&mut self.slab, idx);
+        let incoming = NewOrder {
+            price: new_price,
+            qty: new_qty,
+            timestamp,
+            ..old
+        };
+        let sweep = self.sweep(&incoming, sink);
+        if sweep.remaining == 0 || sweep.stopped_by_stp {
+            self.release(idx, order_id);
+            if sweep.remaining > 0 {
+                sink.on_event(Event::Canceled {
+                    order_id,
+                    remaining_qty: Qty(sweep.remaining),
+                    reason: CancelReason::SelfTrade,
+                });
+            }
+            return Ok(());
+        }
+        let slot = self.slab.get_mut(idx);
+        slot.price = new_price;
+        slot.qty = Qty(sweep.remaining);
+        slot.timestamp = timestamp;
+        self.sides[side].push_back(&mut self.slab, idx);
+        Ok(())
+    }
+
+    /// Matches `taker` against the opposite side until it is filled, nothing
+    /// crosses any more, or self-trade prevention stops it.
+    fn sweep(&mut self, taker: &NewOrder, sink: &mut impl EventSink) -> Sweep {
+        let makers = taker.side.opposite() as usize;
+        let mut remaining = taker.qty.0;
+        while remaining > 0 {
+            let idx = match self.sides[makers].best_level() {
+                Some(level) if is_marketable(taker.side, taker.price, level.price) => level.head,
+                _ => break,
+            };
+            let maker = self.slab.get(idx);
+            if maker.trader_id == taker.trader_id && taker.stp != StpMode::None {
+                if taker.stp != StpMode::CancelNewest {
+                    self.cancel_resting(idx, CancelReason::SelfTrade, sink);
+                }
+                if taker.stp != StpMode::CancelOldest {
+                    return Sweep {
+                        remaining,
+                        stopped_by_stp: true,
+                    };
+                }
+                continue;
+            }
+            let (maker_id, maker_qty) = (maker.order_id, maker.qty.0);
+            let fill = remaining.min(maker_qty);
+            let trade = Event::Trade {
+                maker_id,
+                taker_id: taker.order_id,
+                price: maker.price,
+                qty: Qty(fill),
+                aggressor_side: taker.side,
+            };
+            if fill == maker_qty {
+                self.sides[makers].unlink(&mut self.slab, idx);
+                self.release(idx, maker_id);
+            } else {
+                self.sides[makers].reduce(&mut self.slab, idx, fill);
+            }
+            remaining -= fill;
+            sink.on_event(trade);
+        }
+        Sweep {
+            remaining,
+            stopped_by_stp: false,
+        }
+    }
+
+    /// Read-only check that a fill-or-kill order would fill completely.
+    fn can_fill(&self, order: &NewOrder) -> bool {
+        let mut needed = order.qty.0;
+        let _ = self.sides[order.side.opposite() as usize].try_for_each_level(|level| {
+            if !is_marketable(order.side, order.price, level.price) {
+                return ControlFlow::Break(());
+            }
+            if order.stp == StpMode::None {
+                needed = needed.saturating_sub(level.total_qty.0);
+            } else {
+                for maker in self.queue(level.head) {
+                    if maker.trader_id != order.trader_id {
+                        needed = needed.saturating_sub(maker.qty.0);
+                    } else if order.stp != StpMode::CancelOldest {
+                        return ControlFlow::Break(());
+                    }
+                    if needed == 0 {
+                        break;
+                    }
+                }
+            }
+            if needed == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        needed == 0
+    }
+
+    /// Whether an order at `price` would cross or lock the opposite best.
+    fn crosses(&self, side: Side, price: Price) -> bool {
+        self.sides[side.opposite() as usize]
+            .best_level()
+            .is_some_and(|best| is_marketable(side, price, best.price))
+    }
+
+    /// Checks that a level's total still fits in `u64` once `leaving` is taken
+    /// off and `joining` added.
+    fn check_level_total(
+        &self,
+        side: Side,
+        price: Price,
+        leaving: u64,
+        joining: Qty,
+    ) -> Result<(), RejectReason> {
+        let total = self.sides[side as usize]
+            .level(price)
+            .map_or(0, |level| level.total_qty.0);
+        match (total - leaving).checked_add(joining.0) {
+            Some(_) => Ok(()),
+            None => Err(RejectReason::InvalidQty),
+        }
+    }
+
+    /// Removes a resting order and reports it.
+    fn cancel_resting(&mut self, idx: SlabIndex, reason: CancelReason, sink: &mut impl EventSink) {
+        let order = self.slab.get(idx).to_order();
+        self.sides[order.side as usize].unlink(&mut self.slab, idx);
+        self.release(idx, order.order_id);
+        sink.on_event(Event::Canceled {
+            order_id: order.order_id,
+            remaining_qty: order.qty,
+            reason,
+        });
+    }
+
+    /// Frees the slot and index entry of an unlinked order.
+    fn release(&mut self, idx: SlabIndex, id: OrderId) {
+        self.index.remove(id);
+        self.slab.remove(idx);
+    }
+
+    /// Orders of a queue, front to back.
+    fn queue(&self, head: SlabIndex) -> impl Iterator<Item = NewOrder> + '_ {
+        let mut at = head;
+        std::iter::from_fn(move || {
+            if at == SlabIndex::NONE {
+                return None;
+            }
+            let slot = self.slab.get(at);
+            at = slot.next;
+            Some(slot.to_order())
+        })
+    }
+
+    /// Moves the dense window to start at `new_base_price`.
+    ///
+    /// Purely a performance operation: orders, priorities and every query
+    /// except [`base_price`](Self::base_price) are unaffected. Any base is
+    /// accepted; a window reaching past `i64::MAX` is cut short. Cost is
+    /// proportional to the orders and levels in the old and new windows plus
+    /// the deep levels, and it may allocate, so call it off the hot path.
+    #[cold]
+    pub fn recenter(&mut self, new_base_price: Price) {
+        for side in &mut self.sides {
+            side.recenter(&mut self.slab, new_base_price);
+        }
+    }
+
+    /// First price of the dense window.
+    #[must_use]
+    pub fn base_price(&self) -> Price {
+        self.sides[0].base_price()
+    }
+
+    /// Highest resting bid price.
+    #[must_use]
+    pub fn best_bid(&self) -> Option<Price> {
+        self.best(Side::Bid)
+    }
+
+    /// Lowest resting ask price.
+    #[must_use]
+    pub fn best_ask(&self) -> Option<Price> {
+        self.best(Side::Ask)
+    }
+
+    fn best(&self, side: Side) -> Option<Price> {
+        self.sides[side as usize].best_level().map(|l| l.price)
+    }
+
+    /// Number of resting orders.
+    #[must_use]
+    pub fn order_count(&self) -> usize {
+        self.slab.len()
+    }
+
+    /// Resting orders the slab can hold without allocating. Under `Fixed` this
+    /// is the hard limit; under `Growable` it rises as pages are added.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.slab.capacity()
+    }
+
+    /// Up to `depth` levels of one side, best first. Allocates the result.
+    #[must_use]
+    pub fn l2_snapshot(&self, side: Side, depth: usize) -> Vec<L2Level> {
+        let mut levels = Vec::new();
+        let _ = self.sides[side as usize].try_for_each_level(|level| {
+            if levels.len() == depth {
+                return ControlFlow::Break(());
+            }
+            levels.push(L2Level::from(level));
+            ControlFlow::Continue(())
+        });
+        levels
+    }
+
+    /// The resting order with this id; `qty` is its open quantity.
+    #[must_use]
+    pub fn order(&self, order_id: OrderId) -> Option<NewOrder> {
+        if order_id.0 == 0 {
+            return None;
+        }
+        let idx = self.index.get(order_id)?;
+        Some(self.slab.get(idx).to_order())
+    }
+
+    /// Orders resting at one price, in time priority.
+    pub fn orders_at(&self, side: Side, price: Price) -> impl Iterator<Item = NewOrder> + '_ {
+        let level = self.sides[side as usize].level(price);
+        self.queue(level.map_or(SlabIndex::NONE, |l| l.head))
+    }
+
+    /// Asserts every internal invariant.
+    #[cfg(test)]
+    fn check(&self) {
+        self.slab.check();
+        self.index.check();
+        let orders: usize = self.sides.iter().map(|side| side.check(&self.slab)).sum();
+        assert_eq!(orders, self.slab.len());
+        assert_eq!(orders, self.index.len());
+        for side in [Side::Bid, Side::Ask] {
+            for level in self.l2_snapshot(side, usize::MAX) {
+                for order in self.orders_at(side, level.price) {
+                    assert_eq!(self.order(order.order_id), Some(order));
+                }
+            }
+        }
+        if let (Some(bid), Some(ask)) = (self.best_bid(), self.best_ask()) {
+            assert!(bid < ask, "book is crossed: {bid:?} >= {ask:?}");
+        }
+    }
+}
+
+impl Default for OrderBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for OrderBook {
+    /// A summary; the full storage is megabytes of mostly empty slots.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrderBook")
+            .field("best_bid", &self.best_bid())
+            .field("best_ask", &self.best_ask())
+            .field("order_count", &self.order_count())
+            .field("capacity", &self.capacity())
+            .field("base_price", &self.base_price())
+            .finish()
+    }
+}
+
+/// Field checks shared by `Add` and `Modify`.
+fn validate(id: OrderId, price: Price, qty: Qty) -> Result<(), RejectReason> {
+    if id.0 == 0 {
+        Err(RejectReason::InvalidOrderId)
+    } else if price == Price::INVALID {
+        Err(RejectReason::InvalidPrice)
+    } else if qty.0 == 0 {
+        Err(RejectReason::InvalidQty)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a taker limited to `limit` may trade at `maker_price`.
+#[inline]
+fn is_marketable(taker_side: Side, limit: Price, maker_price: Price) -> bool {
+    match taker_side {
+        Side::Bid => limit >= maker_price,
+        Side::Ask => limit <= maker_price,
+    }
+}
