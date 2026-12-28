@@ -1,8 +1,20 @@
 [package]
 name = "lob-ring"
-description = "SPSC ring buffer for lob-engine (placeholder pending RFC 0001)"
+description = "Bounded lock-free SPSC ring buffer for lob-engine (RFC 0001, section 2)"
 edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# `src/sync.rs` swaps std primitives for loom's when built with `--cfg loom`.
+# This cannot be a dev-dependency: integration tests link the ordinary library
+# target, which never sees dev-dependencies. It is not compiled in normal builds.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[dev-dependencies]
+core_affinity = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
