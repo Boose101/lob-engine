@@ -19,6 +19,10 @@ bench = false
 name = "sim_bench"
 bench = false
 
+[[bin]]
+name = "feed_bench"
+bench = false
+
 [dependencies]
 # Not a dev-dependency: `src/bin/replay_bench.rs` pins its threads too.
 core_affinity = "0.8"
@@ -34,6 +38,11 @@ criterion.workspace = true
 # Owns `main`, so that no libtest thread can allocate behind its back.
 [[test]]
 name = "zero_alloc"
+harness = false
+
+# Owns `main` for the same reason.
+[[test]]
+name = "zero_alloc_tape"
 harness = false
 
 [[bench]]
