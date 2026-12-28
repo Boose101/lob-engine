@@ -11,13 +11,33 @@ publish.workspace = true
 # Keep the default libtest harness from receiving Criterion's CLI flags.
 bench = false
 
+[[bin]]
+name = "replay_bench"
+bench = false
+
 [dependencies]
+# Not a dev-dependency: `src/bin/replay_bench.rs` pins its threads too.
+core_affinity = "0.8"
 hdrhistogram.workspace = true
+lob-core.workspace = true
+lob-ring.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-lob-core.workspace = true
+
+# Owns `main`, so that no libtest thread can allocate behind its back.
+[[test]]
+name = "zero_alloc"
+harness = false
 
 [[bench]]
 name = "baseline"
+harness = false
+
+[[bench]]
+name = "core_micro"
+harness = false
+
+[[bench]]
+name = "ring_micro"
 harness = false
