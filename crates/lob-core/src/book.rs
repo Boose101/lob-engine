@@ -171,7 +171,7 @@ impl OrderBook {
             // not crossed, its own side has no level at that price to overflow.
             TimeInForce::Gtc | TimeInForce::PostOnly if !crosses => {
                 self.check_level_total(order.side, order.price, 0, order.qty)?;
-                if !(self.index.reserve_one() && self.slab.reserve_one()) {
+                if !(self.slab.reserve_one() && self.index.reserve_one()) {
                     return Err(RejectReason::BookFull);
                 }
             }
@@ -554,5 +554,50 @@ fn is_marketable(taker_side: Side, limit: Price, maker_price: Price) -> bool {
     match taker_side {
         Side::Bid => limit >= maker_price,
         Side::Ask => limit <= maker_price,
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+    use crate::TraderId;
+
+    #[test]
+    fn fixed_power_of_two_book_full_does_not_grow_index() {
+        let mut book = OrderBook::with_capacity_policy(CapacityPolicy::Fixed(4)).unwrap();
+        let initial_index_cap = book.index.table_len();
+        let mut events = Vec::new();
+        for id in 1..=4u64 {
+            let order = NewOrder {
+                order_id: OrderId(id),
+                trader_id: TraderId(1),
+                side: Side::Bid,
+                price: Price(100),
+                qty: Qty(10),
+                tif: TimeInForce::Gtc,
+                stp: StpMode::None,
+                timestamp: Timestamp(id),
+            };
+            book.process(Command::Add(order), &mut events).unwrap();
+        }
+        assert_eq!(book.index.table_len(), initial_index_cap);
+
+        let rejected = NewOrder {
+            order_id: OrderId(5),
+            trader_id: TraderId(1),
+            side: Side::Bid,
+            price: Price(100),
+            qty: Qty(10),
+            tif: TimeInForce::Gtc,
+            stp: StpMode::None,
+            timestamp: Timestamp(5),
+        };
+        events.clear();
+        assert_eq!(
+            book.process(Command::Add(rejected), &mut events),
+            Err(RejectReason::BookFull)
+        );
+        assert!(events.is_empty());
+        assert_eq!(book.index.table_len(), initial_index_cap);
     }
 }

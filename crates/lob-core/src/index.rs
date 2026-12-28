@@ -56,6 +56,11 @@ impl OrderIndex {
         Ok(Self::with_table_size(capacity))
     }
 
+    #[cfg(test)]
+    pub(crate) fn table_len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn with_table_size(capacity: usize) -> Self {
         debug_assert!(capacity.is_power_of_two() && capacity >= 2);
         Self {

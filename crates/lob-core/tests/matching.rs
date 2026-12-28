@@ -666,3 +666,59 @@ fn unusable_capacities_fail_construction() {
         too_large
     );
 }
+
+#[test]
+fn modify_same_price_qty_increase_rejects_level_total_overflow() {
+    let mut book = OrderBook::new();
+    let mut events = Vec::new();
+    let o1 = NewOrder {
+        order_id: OrderId(1),
+        trader_id: TraderId(1),
+        side: Side::Bid,
+        price: Price(100),
+        qty: Qty(u64::MAX - 10),
+        tif: TimeInForce::Gtc,
+        stp: StpMode::None,
+        timestamp: Timestamp(1),
+    };
+    let o2 = NewOrder {
+        order_id: OrderId(2),
+        trader_id: TraderId(2),
+        side: Side::Bid,
+        price: Price(100),
+        qty: Qty(5),
+        tif: TimeInForce::Gtc,
+        stp: StpMode::None,
+        timestamp: Timestamp(2),
+    };
+    book.process(Command::Add(o1), &mut events).unwrap();
+    book.process(Command::Add(o2), &mut events).unwrap();
+    events.clear();
+
+    // Increasing o2 from 5 to 11 would push level total_qty to u64::MAX + 1.
+    let res = book.process(
+        Command::Modify {
+            order_id: OrderId(2),
+            new_price: Price(100),
+            new_qty: Qty(11),
+            timestamp: Timestamp(3),
+        },
+        &mut events,
+    );
+    assert_eq!(res, Err(RejectReason::InvalidQty));
+    assert!(events.is_empty());
+    assert_eq!(book.order(OrderId(2)).unwrap().qty, Qty(5));
+
+    // Increasing o2 from 5 to 10 hits u64::MAX exactly and succeeds.
+    book.process(
+        Command::Modify {
+            order_id: OrderId(2),
+            new_price: Price(100),
+            new_qty: Qty(10),
+            timestamp: Timestamp(4),
+        },
+        &mut events,
+    )
+    .unwrap();
+    assert_eq!(book.order(OrderId(2)).unwrap().qty, Qty(10));
+}
