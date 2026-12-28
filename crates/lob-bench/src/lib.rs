@@ -1,9 +1,14 @@
 //! Shared helpers for the `lob-engine` benchmarks.
 //!
 //! Criterion measures throughput and mean cost; HdrHistogram captures the tail
-//! of the latency distribution. The benchmarks themselves live in `benches/`.
+//! of the latency distribution. The microbenchmarks live in `benches/`, the
+//! replay harness of RFC 0001 section 3.3 in `src/bin/replay_bench.rs`.
 
 #![forbid(unsafe_code)]
+
+pub mod affinity;
+pub mod rng;
+pub mod workload;
 
 use hdrhistogram::Histogram;
 
