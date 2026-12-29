@@ -322,21 +322,20 @@ def run_walk_forward(
     another type are noticed. Copies also keep whatever training data a model keeps.
 
     Every block is fitted from scratch to a copy of its training rows. Over a run,
-    that work and copying is quadratic in the number of rows for an expanding window
-    and linear for a rolling one.
+    the work of the solver and that copying are quadratic in the number of rows for an
+    expanding window and linear for a rolling one.
 
-    ``incremental=True`` is EXPERIMENTAL. With an expanding window, it fits the
-    built-in models by adding only the new rows to what is known of the earlier ones.
-    Each training row is then ordinarily reduced once per run (twice for
-    `SelectedRidgeModel`), so that the work of the solver grows linearly; where
-    rounding is seen to matter, all rows are read again (RFC 0003 section 1.7). The
-    results are meant to be those of a new fit up to rounding, but two defects are
-    known, which can change predictions without a warning: rank mismatch with repeated
-    singular values, and penalty selection at the rounding noise floor (section 1.9).
-    Rolling windows and custom models are always fitted from scratch. The default
-    path shares the rule for the rank and the tie rule for the penalty with the
-    incremental one, so on near-singular data it is reproducible but not yet
-    guaranteed right (section 1.9).
+    ``incremental=True`` is EXPERIMENTAL, with no agreement guarantee with fits from
+    scratch, which are the default. With an expanding window, it fits the built-in
+    models by adding only the new rows to what is known of the earlier ones. Each
+    training row is then ordinarily reduced once per run (twice for
+    `SelectedRidgeModel`), so that the work of the solver grows linearly; where rounding
+    is seen to matter, all rows are read again (RFC 0003 section 1.7). The results can
+    differ from those of a new fit by more than rounding of one fit: both paths apply
+    the rules for the rank and the penalty of RFC 0004, and incremental fits read all
+    rows again if these flag a case near one of their limits, but rounding of many
+    updates can add up to more than the rules allow for. Rolling windows and custom
+    models are always fitted from scratch.
 
     Each access to `FoldResult.model` returns a new deep copy, which is cheap for
     the built-in models but not for a model that keeps its training data, so read it
@@ -512,7 +511,7 @@ def _training_rows(
 
 def _mean(values: npt.NDArray[np.float64]) -> float:
     """The mean of finite values, which is finite even if their sum is not."""
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         mean = float(values.mean())
         if not math.isfinite(mean):
             mean = float((values / len(values)).sum())

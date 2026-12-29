@@ -324,6 +324,9 @@ class Immutable:
     """
 
     __slots__ = ()
+    _added_fields: ClassVar[Mapping[str, object]] = MappingProxyType({})
+    """Values of fields that older pickles of a class do not have. A class that does
+    not declare any needs all of its fields."""
     __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -336,7 +339,7 @@ class Immutable:
 
 
 def _rebuild(cls: Any, values: dict[str, object]) -> Any:
-    instance = build_trusted(cls, **values)
+    instance = build_trusted(cls, **{**cls._added_fields, **values})
     instance.__post_init__()
     return instance
 

@@ -357,11 +357,23 @@ def test_extreme_units():
     for scale in (1e-200, 1e200):
         fit = OlsModel().fit(replace_fields(data, X=data.X * scale)).result
         assert fit.rank == 4 and np.isfinite(fit.coefficients).all()
-    for change in ({"X": data.X / np.abs(data.X).max() * 1.7e308}, {"X": data.X * 1e-310}):
+    # One value is so far from the mean that their difference is beyond a float.
+    far = data.X.copy()
+    far[:, 0] = 1.7e308
+    far[0, 0] = -1.7e308
+    for X in (far, data.X * 1e-310):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             with pytest.raises(ValueError, match="too large"):
-                OlsModel().fit(replace_fields(data, **change))
+                OlsModel().fit(replace_fields(data, X=X))
+    # The sum of these is beyond a float, but nothing in the result is.
+    unit = 2.0 ** (1023 - math.frexp(np.abs(data.X).max())[1])
+    expected = OlsModel().fit(data).result
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit = OlsModel().fit(replace_fields(data, X=data.X * unit)).result
+    np.testing.assert_allclose(fit.weights, expected.weights, rtol=1e-12)
+    np.testing.assert_allclose(fit.centres / unit, expected.centres, rtol=1e-12)
 
 
 # Rank
@@ -782,18 +794,51 @@ def test_a_failed_fit_changes_nothing(make):
     assert_same_bits(model.fit(other).result, make().fit(other).result)
 
 
-@pytest.mark.parametrize("failing", [1, 2], ids=["selection", "final refit"])
-def test_failure_in_the_last_step_of_a_fit(monkeypatch, failing):
-    data = noisy_data()
-    model = SelectedRidgeModel(penalties=GRID, validation_size=10).fit(data)
-    before, svd, calls = model.result, np.linalg.svd, []
+STAGES = {
+    "original decomposition": (linear, "_decompose_triangle"),
+    "scaled rank decomposition": (linear, "_decompose_scaled"),
+    "complement": (linear, "_complement"),
+    "retained decomposition": (linear, "_decompose_retained"),
+    "solution": (linear._Decomposition, "ridge"),
+}
+"""The steps of a fit, each of which is one function."""
 
-    def fail(matrix, *args, **kwargs):
-        calls.append(matrix.shape)
-        if len(calls) == failing:
+
+def fail_at(patch, stage, failing):
+    """Makes a stage fail within the decomposition of this number, from 1 on, and
+    returns the list of decompositions so far."""
+    begun = []
+    start = linear._Decomposition.__init__
+
+    def count(self, *args):
+        begun.append(self)
+        start(self, *args)
+
+    owner, name = STAGES[stage]
+    step = getattr(owner, name)
+
+    def fail(*args):
+        if len(begun) == failing:
             raise np.linalg.LinAlgError("no convergence")
-        return svd(matrix, *args, **kwargs)
+        return step(*args)
 
+    patch.setattr(linear._Decomposition, "__init__", count)
+    patch.setattr(owner, name, fail)
+    return begun
+
+
+def deficient_data(seed=0, rows=60, offset=100):
+    """With a direction to drop, so that a fit goes through all stages. With a large
+    offset, incremental fits read all rows again."""
+    data = noisy_data(rows=rows, seed=seed)
+    return make_data(np.column_stack([data.X, data.X[:, 0] + offset]), data.y)
+
+
+@pytest.mark.parametrize("stage", list(STAGES))
+@pytest.mark.parametrize("failing", [1, 2], ids=["selection", "final refit"])
+def test_failure_in_the_last_step_of_a_fit(monkeypatch, failing, stage):
+    model = SelectedRidgeModel(penalties=GRID, validation_size=10).fit(deficient_data())
+    before, other = model.result, deficient_data(seed=1)
     selected = []
     select = linear.select_penalty
 
@@ -802,15 +847,56 @@ def test_failure_in_the_last_step_of_a_fit(monkeypatch, failing):
         return selected[-1]
 
     monkeypatch.setattr(linear, "select_penalty", spy)
-    monkeypatch.setattr(np.linalg, "svd", fail)
-    with pytest.raises(np.linalg.LinAlgError):
-        model.fit(noisy_data(seed=1))
-    assert len(calls) == failing and len(selected) == failing - 1
+    with monkeypatch.context() as patch:
+        begun = fail_at(patch, stage, failing)
+        with pytest.raises(np.linalg.LinAlgError):
+            model.fit(other)
+        assert len(begun) == failing and len(selected) == failing - 1
     assert model.result is before
     # One decomposition selects among all candidates, and one more fits the winner.
-    calls.clear()
-    failing = 0
-    assert model.fit(noisy_data(seed=1)).result is not before and len(calls) == 2
+    with monkeypatch.context() as patch:
+        begun = fail_at(patch, stage, failing=0)
+        assert model.fit(other).result is not before and len(begun) == 2
+    fresh = SelectedRidgeModel(penalties=GRID, validation_size=10).fit(other)
+    assert_same_bits(model.result, fresh.result)
+
+
+@pytest.mark.parametrize("stage", [*STAGES, "update"])
+@pytest.mark.parametrize("failing", [1, 2], ids=["selection", "final refit"])
+def test_failure_in_the_last_step_of_an_incremental_fit(monkeypatch, failing, stage):
+    """The rows that were added stay valid, or are added again."""
+    data = deficient_data(rows=90)
+    make = lambda: SelectedRidgeModel(penalties=GRID, validation_size=10)  # noqa: E731
+    fits, fresh = linear.ExpandingFits(data), linear.ExpandingFits(data)
+    model, expected = make(), make()
+    for each, fitted in ((fits, model), (fresh, expected)):
+        each.fit(fitted, 40)
+    before = model.result
+    with monkeypatch.context() as patch:
+        if stage == "update":
+            state = fits._known if failing == 1 else fits._whole
+
+            def fail(*args, **kwargs):
+                raise np.linalg.LinAlgError("no convergence")
+
+            def update(rows):
+                patch.setattr(np.linalg, "qr", fail)
+                linear._RunningTriangle.update(state, rows)
+
+            patch.setattr(state, "update", update)
+        else:
+            fail_at(patch, stage, failing)
+        with pytest.raises(np.linalg.LinAlgError):
+            fits.fit(model, 60)
+    assert model.result is before
+    # The same number of rows again, then more.
+    for rows in (60, 90):
+        fits.fit(model, rows)
+        fresh.fit(expected, rows)
+        assert_same_bits(model.result, expected.result)
+        assert fits.target_mean(rows) == fresh.target_mean(rows)
+        assert_close_fits(model, make().fit(data.take(slice(0, rows))), data.features)
+    assert fits.rereads == fresh.rereads == 0
 
 
 @pytest.mark.parametrize(
@@ -3020,12 +3106,19 @@ def test_validation_errors_whose_terms_are_too_large():
 
 
 @pytest.mark.parametrize("grid", [(0, 10), (10, 0)])
-def test_positive_errors_never_tie_with_none(grid):
+def test_no_error_has_no_precedence_over_rounding(grid):
     x = np.array([-1.0, 1, 0, LEAST, 0, 0, 0, 0, 0])
     selection = select_penalty(make_data(x[:, None], x), grid, validation_size=6)
-    # The other error is 5e-324 / sqrt(6), less than half of the least number.
-    assert selection.penalty == 0 and dict(selection.errors) == {0: 0, 10: LEAST}
+    # The other error is 5e-324 / sqrt(6), less than half of the least number. It is
+    # positive, but far below what rounding can do to targets of 1.
+    assert selection.penalty == 10 and dict(selection.errors) == {0: 0, 10: LEAST}
     assert pickle.loads(pickle.dumps(selection)) == selection
+    with pytest.raises(ValueError, match="smallest error"):
+        replace_fields(selection, penalty=0)
+    # Without a floor, only 0 ties with 0.
+    replace_fields(selection, penalty=0, noise_floor=0)
+    with pytest.raises(ValueError, match="smallest error"):
+        replace_fields(selection, noise_floor=0)
 
 
 def test_choices_among_the_least_numbers():
@@ -3156,7 +3249,8 @@ def test_incremental_fits_are_those_from_scratch(kind):
                 fits.fit(model, stop)
                 assert_close_fits(model, make().fit(part), part.features)
                 assert fits.target_mean(stop) == pytest.approx(part.y.mean(), abs=1e-14)
-            assert fits.rereads == 0
+            # A dropped direction next to a large offset is not certain enough.
+            assert fits.rereads == 0 or kind == "collinear offset"
 
 
 @pytest.mark.parametrize("block", [1, 3, 50])
@@ -3387,7 +3481,8 @@ def test_who_gets_incremental_fits(monkeypatch):
             )
 
 
-# Known defects of incremental fits (RFC 0003 section 1.9)
+# Degenerate data (RFC 0003 section 1.9), on which the rules of RFC 0004 make both paths
+# agree: nothing but rounding used to decide the rank or the penalty there
 
 
 def repeated_singular_values():
@@ -3423,7 +3518,7 @@ def tail_of_zeros():
     return x[:, None], x, 1, make, schedule
 
 
-DEFECTS = {
+DEGENERATE = {
     "repeated singular values": (repeated_singular_values, 128),
     "tail at the mean": (tail_at_the_mean, 128),
     "tail of zeros": (tail_of_zeros, 111),
@@ -3439,29 +3534,73 @@ def last_fold_and_reference(case, incremental):
     return fold, make().fit(data.take(slice(0, fold.n_train))), data
 
 
-@pytest.mark.parametrize("name", list(DEFECTS))
+@pytest.mark.parametrize("name", list(DEGENERATE))
 def test_the_default_equals_a_fit_of_its_own_even_there(name):
-    """Which rank or penalty that is depends on rounding too, but not on the path."""
-    case, rows = DEFECTS[name]
+    case, rows = DEGENERATE[name]
     fold, reference, _ = last_fold_and_reference(case, incremental=False)
     assert_same_bits(fold.model.result, reference.result)
     assert fold.n_train == rows
 
 
-# These become ordinary tests when the hardening of section 1.9 lands. The marker is
-# not strict: whether the rank differs, rather than only the predictions, depends on
-# the kernel of the linear algebra library, and a strict marker would fail the suite
-# wherever the defect shows in another way.
-@pytest.mark.xfail(strict=False, raises=AssertionError, reason="RFC 0003 section 1.9")
-@pytest.mark.parametrize("name", list(DEFECTS))
-def test_incremental_fits_have_known_defects(name):
-    fold, reference, data = last_fold_and_reference(DEFECTS[name][0], incremental=True)
+def assert_same_as_from_scratch(name):
+    fold, reference, data = last_fold_and_reference(DEGENERATE[name][0], incremental=True)
     ours, theirs = fold.model.result, reference.result
     assert (ours.rank, ours.penalty) == (theirs.rank, theirs.penalty)
-    np.testing.assert_allclose(
-        fold.signal.predictions, reference.predict(data.features.take(fold.signal.source_indices)).predictions,
-        rtol=1e-9, atol=0,
-    )
+    rows = data.features.take(fold.signal.source_indices)
+    expected = reference.predict(rows).predictions
+    np.testing.assert_allclose(fold.signal.predictions, expected, rtol=1e-9, atol=0)
+    return ours
+
+
+def watch(monkeypatch):
+    """Two lists that fill up: the selections, each with whether it was ambiguous, and
+    the numbers of rows of the decompositions that read all of them."""
+    selections, read = [], []
+    select, decompose = linear._select, linear._decompose
+
+    def note_selection(*args):
+        selection, decomposition = select(*args)
+        selections.append((selection, decomposition.ambiguous_penalty))
+        return selection, decomposition
+
+    def note_rows(dataset, rcond, rows):
+        read.append(rows)
+        return decompose(dataset, rcond, rows)
+
+    monkeypatch.setattr(linear, "_select", note_selection)
+    monkeypatch.setattr(linear, "_decompose", note_rows)
+    return selections, read
+
+
+def test_repeated_singular_values_have_one_rank_on_both_paths():
+    assert assert_same_as_from_scratch("repeated singular values").rank == 3
+
+
+@pytest.mark.parametrize(
+    ("name", "penalty"), [("tail at the mean", 100), ("tail of zeros", 1)]
+)
+def test_penalties_at_the_noise_floor_are_the_same_on_both_paths(
+    monkeypatch, name, penalty
+):
+    assert assert_same_as_from_scratch(name).penalty == penalty
+    selections, read = watch(monkeypatch)
+    X, y, horizon, make, schedule = DEGENERATE[name][0]()
+    data = make_data(X, y, horizon=horizon, sample_interval_ns=10)
+    for incremental in (True, False):
+        selections.clear(), read.clear()
+        run = run_walk_forward(
+            make,
+            data.features,
+            data,
+            CausalSchedule(**schedule),
+            incremental=incremental,
+        )
+        assert run.folds[-1].model.result.penalty == penalty
+        selection, ambiguous = selections[-1]
+        assert selection.penalty == penalty and ambiguous is False
+        assert max(selection.errors.values()) <= selection.noise_floor
+        # From scratch, every fold reads its rows for the selection and for the fit.
+        assert len(read) == (0 if incremental else 2 * len(selections))
 
 
 # The benchmark

@@ -39,15 +39,16 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p lob-bench --bin sim_benc
 ```
 
 Cost of walk-forward runs by number of rows (RFC 0003 section 1.7). By default, every
-block is fitted from scratch, so with an expanding window, time and copying grow
-quadratically; with a rolling window, the solver work and the copying grow
-linearly for a fixed window and block size, apart from the searches described in
-section 1.7. The benchmark compares both
-with incremental fits of the built-in linear models (`incremental=True`), whose time
-ordinarily grows linearly. These are experimental and have known defects (section
-1.9). The default path shares the same rank and tie rules, so on near-singular
-data it is reproducible but not yet guaranteed right. Linear cost of expanding
-runs is pending until they are fixed and the default:
+block is fitted from scratch, so with an expanding window, the solver work and the
+copying grow quadratically; with a rolling window, the solver work and the copying grow
+linearly for a fixed window and block size, apart from the searches described in section
+1.7. The benchmark compares both with incremental fits of the built-in linear models
+(`incremental=True`), whose solver work ordinarily grows linearly. `incremental=True` is
+opt-in and EXPERIMENTAL, with no agreement guarantee with fits from scratch. Both paths
+apply the rank and penalty rules of RFC 0004, and incremental fits read all rows again
+if the rules flag a case near one of their limits. Rounding of many updates can still
+add up to a different result. Linear cost of expanding runs stays pending while fits
+from scratch are the default:
 
 ```sh
 uv run python benchmarks/walk_forward_scaling.py
