@@ -17,6 +17,7 @@ ring buffer, RFC 0002 the feeds, the simulator and the Python bindings.
 | `crates/lob-py` | PyO3 bindings, built as `lob_engine._core` |
 | `python/lob_engine` | Python package (`alpha`, `eval`) |
 | `tests` | Python tests |
+| `benchmarks` | Python benchmarks |
 | `docs/rfcs` | Design documents |
 
 ## Development
@@ -35,6 +36,21 @@ Throughput of the simulator, against the floors of RFC 0002:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p lob-bench --bin sim_bench
+```
+
+Cost of walk-forward runs by number of rows (RFC 0003 section 1.7). By default, every
+block is fitted from scratch, so with an expanding window, time and copying grow
+quadratically; with a rolling window, the solver work and the copying grow
+linearly for a fixed window and block size, apart from the searches described in
+section 1.7. The benchmark compares both
+with incremental fits of the built-in linear models (`incremental=True`), whose time
+ordinarily grows linearly. These are experimental and have known defects (section
+1.9). The default path shares the same rank and tie rules, so on near-singular
+data it is reproducible but not yet guaranteed right. Linear cost of expanding
+runs is pending until they are fixed and the default:
+
+```sh
+uv run python benchmarks/walk_forward_scaling.py
 ```
 
 ## Python

@@ -233,20 +233,23 @@ class _ArrayField:
     def __get__(self, instance: object, owner: type | None = None) -> Any:
         if instance is None:
             return self
-        stored = self.stored(instance)
+        stored = self._stored(instance)
         return np.ndarray(stored.shape, self._dtype, stored.data, stored.offset)
 
     def __set__(self, instance: object, values: Any) -> None:
         check_array(self._name, values, self._dtype, self._ndim)
-        self.install(instance, freeze(values))
+        self._install(instance, freeze(values))
 
-    def stored(self, instance: object) -> StoredArray:
+    def _stored(self, instance: object) -> StoredArray:
         """The bytes themselves, to share them without copying."""
         stored: StoredArray = self._slot.__get__(instance)
         return stored
 
-    def install(self, instance: object, stored: StoredArray) -> None:
-        """Shares existing bytes, which a constructor does not accept."""
+    def _install(self, instance: object, stored: StoredArray) -> None:
+        """Shares existing bytes, which a constructor does not accept.
+
+        Private like `_stored`: it writes to finished instances as well.
+        """
         data, shape, offset, block = stored
         size = np.dtype(self._dtype).itemsize
         # `type` instead of `isinstance`: only bytes proper are known not to change.
@@ -300,7 +303,7 @@ def build_trusted(cls: type[_Type], **values: object) -> _Type:
         if array is None:
             object.__setattr__(instance, name, value)
         elif isinstance(value, StoredArray):
-            array.install(instance, value)
+            array._install(instance, value)
         else:
             raise TypeError(f"{name} must be a StoredArray")
     return instance
@@ -310,7 +313,7 @@ def stored_array(instance: object, name: str) -> StoredArray:
     """The storage behind an array field."""
     array = _array_field(type(instance), name)
     assert array is not None
-    return array.stored(instance)
+    return array._stored(instance)
 
 
 class Immutable:
@@ -327,7 +330,7 @@ class Immutable:
         values: dict[str, object] = {}
         for name in (field.name for field in fields(self)):
             array = _array_field(type(self), name)
-            value = getattr(self, name) if array is None else array.stored(self)
+            value = getattr(self, name) if array is None else array._stored(self)
             values[name] = dict(value) if isinstance(value, MappingProxyType) else value
         return _rebuild, (type(self), values)
 

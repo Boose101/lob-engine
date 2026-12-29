@@ -74,19 +74,15 @@ class FeatureSpec(Immutable):
                 object.__setattr__(self, name, check_name(name, value))
 
 
-def _check_features(
-    X: npt.NDArray[np.float64], names: object, spec: object
-) -> tuple[str, ...]:
-    """Checks what datasets with and without labels share; returns the names."""
+def check_feature_names(names: object, columns: int, spec: object) -> tuple[str, ...]:
+    """Returns the names of so many columns, which must agree with the spec."""
     if not isinstance(names, (tuple, list)):
         raise ValueError("feature_names must be a tuple of names")
     names = tuple(check_name("feature name", name) for name in names)
-    if not names or len(names) != X.shape[1]:
-        raise ValueError(f"{len(names)} feature_names for {X.shape[1]} columns")
+    if not names or len(names) != columns:
+        raise ValueError(f"{len(names)} feature_names for {columns} columns")
     if len(set(names)) != len(names):
         raise ValueError("feature_names must be unique")
-    if not np.isfinite(X).all():
-        raise ValueError("X must be finite")
     if not isinstance(spec, FeatureSpec):
         raise ValueError(f"spec must be a FeatureSpec, not {spec!r}")
     levels = sum(re.fullmatch("ofi_l[0-9]+", name) is not None for name in names)
@@ -95,6 +91,49 @@ def _check_features(
             f"{levels} features ofi_l* for a selected_depth of {spec.selected_depth}"
         )
     return names
+
+
+def _check_features(
+    X: npt.NDArray[np.float64], names: object, spec: object
+) -> tuple[str, ...]:
+    """Checks what datasets with and without labels share; returns the names."""
+    names = check_feature_names(names, X.shape[1], spec)
+    if not np.isfinite(X).all():
+        raise ValueError("X must be finite")
+    return names
+
+
+def check_same_features(
+    names: tuple[str, ...],
+    spec: FeatureSpec,
+    expected_names: tuple[str, ...],
+    expected_spec: FeatureSpec,
+) -> None:
+    """Raises ValueError unless both descriptions can be of the same features.
+
+    None is compatible with any value. Not compared are target and horizon, which
+    only labels have, and `source_id`, since other tables have the same features.
+    """
+    if names != expected_names:
+        given, wanted = set(names), set(expected_names)
+        missing = [name for name in expected_names if name not in given]
+        extra = [name for name in names if name not in wanted]
+        difference = "reordered"
+        if missing or extra:
+            difference = f"missing {missing}, extra {extra}"
+        raise ValueError(f"features differ from those of the training data: {difference}")
+    for name in (
+        "extracted_depth",
+        "selected_depth",
+        "tick_size_nanos",
+        "symbol",
+        "sample_interval_ns",
+    ):
+        value, expected = getattr(spec, name), getattr(expected_spec, name)
+        if value is not None and expected is not None and value != expected:
+            raise ValueError(
+                f"{name} is {value!r}, but {expected!r} for the training data"
+            )
 
 
 @final
@@ -236,23 +275,55 @@ class AlphaDataset(Immutable):
 
 
 def _check_clock(dataset: AlphaDataset) -> None:
-    """Raises ValueError if rows and label ends disagree about the time.
+    """Raises ValueError if rows and label ends disagree about the time."""
+    wrong = clock_contradiction(
+        dataset.source_indices,
+        dataset.timestamps_ns,
+        dataset.label_end_indices,
+        dataset.label_end_timestamps_ns,
+    )
+    if wrong:
+        raise ValueError(f"a label ends at {wrong} its end")
 
-    Both give times of rows of the same feature table, where a later row is never
-    earlier. So the end of a label lies between the kept rows around it, and if it
-    is a kept row itself, both are that row and leave a single possible time.
+
+def clock_contradiction(
+    rows: npt.NDArray[np.int64],
+    times: npt.NDArray[np.int64],
+    others: npt.NDArray[np.int64],
+    other_times: npt.NDArray[np.int64],
+) -> str | None:
+    """How `others` contradict the times of `rows`, or None if they do not.
+
+    Both are rows of the same feature table, where a later row is never earlier.
+    So the time of another row lies between those of the known rows around it, and
+    if it is a known row itself, both are that row and leave one possible time.
     """
-    rows, times = dataset.source_indices, dataset.timestamps_ns
-    ends, end_times = dataset.label_end_indices, dataset.label_end_timestamps_ns
-    # The last kept row up to each end; there is always the row of the label.
-    before = np.searchsorted(rows, ends, side="right") - 1
-    if (end_times < times[before]).any():
-        raise ValueError("a label ends at an earlier time than a row before its end")
-    # The first kept row from each end on, if any.
-    after = np.searchsorted(rows, ends, side="left")
+    # The last known row up to each of the others, if any.
+    before = np.searchsorted(rows, others, side="right") - 1
+    known = before >= 0
+    if (other_times[known] < times[before[known]]).any():
+        return "an earlier time than a row before"
+    # The first known row from each of the others on, if any.
+    after = np.searchsorted(rows, others, side="left")
     known = after < len(rows)
-    if (end_times[known] > times[after[known]]).any():
-        raise ValueError("a label ends at a later time than a row after its end")
+    if (other_times[known] > times[after[known]]).any():
+        return "a later time than a row after"
+    return None
+
+
+def count_known(dataset: AlphaDataset, row: int, time: int, embargo: int) -> int:
+    """Number of leading rows whose label was known when a source row appeared.
+
+    Their labels end more than `embargo` source rows before `row`, and at a
+    timestamp before `time`. Rows can share a timestamp, so neither implies the
+    other.
+    """
+    # In Python integers, which cannot overflow. Labels never end before row 1.
+    limit = max(0, row - embargo)
+    return min(
+        int(np.searchsorted(dataset.label_end_indices, limit, side="left")),
+        int(np.searchsorted(dataset.label_end_timestamps_ns, time, side="left")),
+    )
 
 
 @final
@@ -382,7 +453,12 @@ def _as_slice(name: str, rows: npt.NDArray[np.int64]) -> slice:
 
 @runtime_checkable
 class AlphaModel(Protocol):
-    """What a model has to offer. Implementations need not inherit from this."""
+    """What a model has to offer. Implementations need not inherit from this.
+
+    `run_walk_forward` also needs `copy.deepcopy` to return a model that predicts the
+    same and shares no state that changes, because results keep such copies
+    (`FoldResult`). Both are obligations of the model: only its type is checked.
+    """
 
     def fit(self, dataset: AlphaDataset) -> Self:
         """Learns from `dataset` and returns the model itself."""
