@@ -1,7 +1,8 @@
 //! Throughput floors of the feed (RFC 0002 section 4).
 //!
 //! Converts a synthetic ITCH 5.0 session to a tape in memory, and replays a
-//! memory-mapped synthetic tape into an `OrderBook`. Prints every run and the
+//! memory-mapped synthetic tape into an `OrderBook`. The converted session, a tape
+//! of venue deltas, is replayed as well, but there is no floor for that. Prints every run and the
 //! median next to the RFC's floor. Exits with 1 if a floor is missed. The floors
 //! are meant for a native release build:
 //!
@@ -13,15 +14,15 @@ use std::error::Error;
 use std::fs;
 use std::hint::black_box;
 use std::io::Cursor;
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use lob_bench::rng::XorShift;
-use lob_core::{CapacityPolicy, Event, OrderBook, Price, LADDER_TICKS};
+use lob_bench::temp_tape::map_new_tape;
+use lob_core::{CapacityPolicy, Command, Event, OrderBook, Price, LADDER_TICKS};
 use lob_feed::{
-    convert_itch_to_tape, Frames, ItchConfig, MmapTapeReader, Symbol, SyntheticConfig,
-    SyntheticFeed, TapeError, TapeEvent, TapeMeta, TapeView, TapeWriter,
+    convert_itch_to_tape, Frames, ItchConfig, Symbol, SyntheticConfig, SyntheticFeed, TapeError,
+    TapeEvent, TapeFlow, TapeIter, TapeMeta, TapeView,
 };
 
 const SEED: u64 = 0x5EED;
@@ -74,8 +75,8 @@ fn print_machine() -> std::io::Result<()> {
 }
 
 /// Calls `run`, which returns how much it processed and how long that took, and
-/// returns whether the median throughput reaches `floor`.
-fn measure(name: &str, floor: f64, mut run: impl FnMut() -> (u64, Duration)) -> bool {
+/// returns whether the median throughput reaches `floor`, if there is one.
+fn measure(name: &str, floor: Option<f64>, mut run: impl FnMut() -> (u64, Duration)) -> bool {
     let mut rates = [(); RUNS].map(|()| {
         let (count, elapsed) = run();
         count as f64 / elapsed.as_secs_f64() / 1e6
@@ -83,11 +84,15 @@ fn measure(name: &str, floor: f64, mut run: impl FnMut() -> (u64, Duration)) -> 
     let runs = rates.map(|rate| format!("{rate:.2}")).join(" ");
     rates.sort_unstable_by(f64::total_cmp);
     let (worst, median, best) = (rates[0], rates[RUNS / 2], rates[RUNS - 1]);
-    let passed = median >= floor;
-    let verdict = if passed { "PASS" } else { "FAIL" };
+    let passed = floor.is_none_or(|floor| median >= floor);
+    let verdict = match floor {
+        Some(floor) if passed => format!(" >= {floor} PASS"),
+        Some(floor) => format!(" >= {floor} FAIL"),
+        None => String::new(),
+    };
     println!("{name}");
     println!("  runs: {runs}");
-    println!("  worst {worst:.2}, best {best:.2}, median {median:.2} >= {floor} {verdict}");
+    println!("  worst {worst:.2}, best {best:.2}, median {median:.2}{verdict}");
     passed
 }
 
@@ -125,7 +130,7 @@ fn bench_convert() -> Result<bool, Box<dyn Error>> {
     let records = stats.commands + stats.trade_marks + stats.system_events;
     check_converted(&sink, records, session.live.len())?;
 
-    let passed = measure("ITCH -> .lob, in memory", CONVERT_FLOOR, || {
+    let passed = measure("ITCH -> .lob, in memory", Some(CONVERT_FLOOR), || {
         sink.clear();
         let start = Instant::now();
         let out = Cursor::new(&mut sink);
@@ -136,6 +141,19 @@ fn bench_convert() -> Result<bool, Box<dyn Error>> {
         (run.messages, elapsed)
     });
     check_converted(&sink, records, session.live.len())?;
+
+    let view = TapeView::from_bytes(&sink)?;
+    let mut events = Vec::with_capacity(16);
+    measure("venue deltas -> OrderBook, in memory", None, || {
+        let mut book = new_book(2 * ITCH_MAX_LIVE, Price(MID_TICKS));
+        let start = Instant::now();
+        let replay = replay(black_box(view).iter(), &mut book, &mut events);
+        black_box(&book);
+        let elapsed = start.elapsed();
+        let replay = replay.expect("valid tape");
+        assert_eq!((replay.records, replay.rejects), (records, 0));
+        (replay.records, elapsed)
+    });
     Ok(passed)
 }
 
@@ -158,18 +176,22 @@ fn bench_replay() -> Result<bool, Box<dyn Error>> {
         count: TAPE_RECORDS,
         ..SyntheticConfig::default()
     };
-    let path = std::env::temp_dir().join(format!("lob-feed-bench-{}.lob", std::process::id()));
-    let reader = write_tape(&path, config).and_then(|()| Ok(MmapTapeReader::open(&path)?));
-    // The mapping outlives the directory entry. Report the first failure, but
-    // clean up in any case.
-    let removed = fs::remove_file(&path);
-    let reader = reader?;
-    removed?;
+    let meta = TapeMeta {
+        seed: config.seed,
+        ..TapeMeta::default()
+    };
+    let feed = SyntheticFeed::new(config)?;
+    let reader = map_new_tape(meta, |writer| {
+        for record in feed {
+            writer.write_record(&record)?;
+        }
+        Ok(())
+    })?;
 
     println!("\nsynthetic tape: {} records", reader.len());
     let mut events = Vec::with_capacity(1024);
     let mut last = None;
-    let passed = measure("mmap .lob -> OrderBook", REPLAY_FLOOR, || {
+    let passed = measure("mmap .lob -> OrderBook", Some(REPLAY_FLOOR), || {
         // The tape starts from an empty book: replayed into a used one, its adds
         // would collide with the orders left over. So every run gets a new book,
         // allocated up front for more orders than the feed ever has resting.
@@ -188,19 +210,6 @@ fn bench_replay() -> Result<bool, Box<dyn Error>> {
     println!("  {replay:?}, {resting} orders resting at the end");
     assert_eq!(replay.rejects, 0, "the synthetic feed is never rejected");
     Ok(passed)
-}
-
-fn write_tape(path: &Path, config: SyntheticConfig) -> Result<(), Box<dyn Error>> {
-    let meta = TapeMeta {
-        seed: config.seed,
-        ..TapeMeta::default()
-    };
-    let mut writer = TapeWriter::create(path, meta)?;
-    for record in SyntheticFeed::new(config)? {
-        writer.write_record(&record)?;
-    }
-    writer.finish()?;
-    Ok(())
 }
 
 /// A book for `capacity` orders with its dense window centred on `centre`.
@@ -222,18 +231,34 @@ struct Replay {
 }
 
 fn replay(
-    tape: impl Iterator<Item = Result<TapeEvent, TapeError>>,
+    tape: TapeIter<'_>,
     book: &mut OrderBook,
     events: &mut Vec<Event>,
 ) -> Result<Replay, TapeError> {
+    let flow = tape.flow();
     let mut totals = Replay::default();
+    let mut replaced = None;
     for event in tape {
         totals.records += 1;
-        if let TapeEvent::Command { command, .. } = event? {
-            events.clear();
-            totals.rejects += u64::from(book.process(command, events).is_err());
-            totals.events += events.len() as u64;
+        let event = event?;
+        if let (TapeEvent::Replaced { order_id, .. }, TapeFlow::VenueDeltas) = (event, flow) {
+            replaced = Some(order_id);
+            continue;
         }
+        let Some(command) = event.command() else {
+            continue;
+        };
+        events.clear();
+        let result = match (flow, replaced.take(), command) {
+            (TapeFlow::Orders, ..) => book.process(command, events),
+            (TapeFlow::VenueDeltas, Some(old), Command::Add(new)) => book
+                .replace(old, new.order_id, new.price, new.qty, new.timestamp)
+                .map(|_| ()),
+            (TapeFlow::VenueDeltas, Some(_), _) => return Err(TapeError::UnpairedReplacement),
+            (TapeFlow::VenueDeltas, None, _) => book.apply_delta(command, events),
+        };
+        totals.rejects += u64::from(result.is_err());
+        totals.events += events.len() as u64;
     }
     Ok(totals)
 }

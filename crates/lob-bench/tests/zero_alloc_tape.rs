@@ -9,17 +9,15 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use lob_bench::temp_tape::map_new_tape;
 use lob_bench::workload::{new_book, Tally};
 use lob_core::{
     CapacityPolicy, Command, Event, NewOrder, OrderBook, OrderId, Price, Qty, Side, StpMode,
     TimeInForce, Timestamp, TraderId, LADDER_TICKS,
 };
-use lob_feed::{
-    MmapTapeReader, SyntheticConfig, SyntheticFeed, TapeError, TapeEvent, TapeMeta, TapeWriter,
-};
+use lob_feed::{MmapTapeReader, SyntheticConfig, SyntheticFeed, TapeError, TapeEvent, TapeMeta};
 
 const SEED: u64 = 0x5EED;
 const WARMUP: usize = 50_000;
@@ -72,16 +70,6 @@ fn count_allocations(f: impl FnOnce()) -> (usize, usize) {
     (ALLOCS.load(Relaxed), REALLOCS.load(Relaxed))
 }
 
-/// Removes the file when dropped, so that a panic does not leave it behind.
-struct TempFile(PathBuf);
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        // It does not exist if creating it is what failed.
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn main() {
     check_counter_counts();
 
@@ -107,23 +95,19 @@ fn main() {
     println!("zero_alloc_tape: ok");
 }
 
-/// Writes everything `feed` generates to a temporary file and maps it. The file
-/// is gone when this returns; the mapping outlives the directory entry.
+/// A mapped temporary tape of everything `feed` generates.
 fn map_tape(feed: &mut SyntheticFeed) -> MmapTapeReader {
-    let name = format!("lob-bench-zero-alloc-tape-{}.lob", std::process::id());
-    let file = TempFile(std::env::temp_dir().join(name));
     let meta = TapeMeta {
         seed: SEED,
         ..TapeMeta::default()
     };
-    let mut writer = TapeWriter::create(&file.0, meta).expect("writable directory");
-    for record in feed {
-        writer.write_record(&record).expect("disk has room");
-    }
-    drop(writer.finish().expect("disk has room"));
-    let tape = MmapTapeReader::open(&file.0).expect("tape was just written");
-    std::fs::remove_file(&file.0).expect("file exists");
-    tape
+    map_new_tape(meta, |writer| {
+        for record in feed {
+            writer.write_record(&record)?;
+        }
+        Ok(())
+    })
+    .expect("temporary directory has room")
 }
 
 /// A gate that cannot fail proves nothing: check that the counters move, both

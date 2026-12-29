@@ -22,7 +22,6 @@ extension-module = [
     "dep:lob-core",
     "dep:lob-feed",
     "dep:lob-sim",
-    "dep:memmap2",
     "dep:numpy",
     "dep:pyo3-arrow",
 ]
@@ -33,7 +32,6 @@ arrow-schema = { workspace = true, optional = true }
 lob-core = { workspace = true, optional = true }
 lob-feed = { workspace = true, optional = true }
 lob-sim = { workspace = true, optional = true }
-memmap2 = { version = "0.9", optional = true }
 numpy = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-arrow = { workspace = true, optional = true }

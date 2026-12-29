@@ -1,4 +1,4 @@
-//! The `.lob` binary tape, version 1 (RFC 0002 §1.2).
+//! The `.lob` binary tape, version 2 (RFC 0002 §1.2).
 //!
 //! A tape is a 64-byte [`TapeHeader`] followed by 48-byte [`LobRecord`]s and
 //! nothing else. All integers are little-endian. Everything is decoded with
@@ -11,10 +11,36 @@
 //! | `kind` | `order_id` | `price_ticks` | `qty` | `trader_id` | `side` | `tif`, `stp` | `aux_flags` |
 //! |---|---|---|---|---|---|---|---|
 //! | 0 Add | yes | limit | open | yes | yes | yes | 0 |
-//! | 1 Cancel | yes | 0 | 0 | 0 | 0 | 0 | 0 |
+//! | 1 Cancel | yes | 0 | 0 | 0 | 0 | 0 | bit 0: replaced |
 //! | 2 Modify | yes | new limit | new open | 0 | 0 | 0 | 0 |
 //! | 3 TradeMark | maker | execution | executed | 0 | maker's | 0 | bit 0: printable |
 //! | 4 SystemEvent | 0 | 0 | 0 | 0 | 0 | 0 | ASCII event code |
+//!
+//! Whether the commands are requests to be matched or a venue's reports of what
+//! happened is a property of the whole tape, see [`TapeFlow`]. Version 1 did not
+//! record it, so tapes of that version are refused.
+//!
+//! # Replacements
+//!
+//! When a venue replaces an order by another one, that is a single change of its
+//! book, but two records: a `Cancel` of the old order with [`AUX_REPLACED`] set,
+//! then at once an `Add` of the new one with the same timestamp and on the same
+//! side. The mark is what tells the pair from a cancel and an unrelated add that
+//! happen to be neighbours. It decodes to [`TapeEvent::Replaced`]. On a tape of
+//! [`TapeFlow::VenueDeltas`], whoever shows the book to others should apply both
+//! records before doing so, for instance with
+//! [`OrderBook::replace`](lob_core::OrderBook::replace): the state in between
+//! never existed. On a tape of [`TapeFlow::Orders`] the mark means nothing.
+//!
+//! # Trade marks
+//!
+//! A tape need not have trade marks: see
+//! [`ItchConfig::trade_marks`](crate::ItchConfig::trade_marks). Without them, an
+//! execution looks like a cancel or a reduction, and a replay finds no trades. If
+//! it has them, an execution on a venue tape is two records: the [`TradeMark`], then at once
+//! the `Modify` or `Cancel` that takes the executed shares out of the book. When
+//! the mark is read, the book therefore still contains them. The second record
+//! is not another trade: count executions by their marks only.
 
 #![forbid(unsafe_code)]
 
@@ -34,8 +60,9 @@ use crate::itch::{Symbol, SystemEventCode};
 
 /// First eight bytes of every tape.
 pub const MAGIC: [u8; 8] = *b"LOBTAPE\0";
-/// The only format version there is.
-pub const VERSION: u16 = 1;
+/// The format version that is written, and the only one that is read. Version 1
+/// had the same layout, but its flags did not tell what the commands mean.
+pub const VERSION: u16 = 2;
 /// Encoded size of a [`TapeHeader`].
 pub const HEADER_SIZE: usize = 64;
 /// Encoded size of a [`LobRecord`].
@@ -56,11 +83,19 @@ pub const KIND_SYSTEM_EVENT: u8 = 4;
 /// of a trade mark are reserved and ignored.
 pub const AUX_PRINTABLE: u8 = 1;
 
-/// Offset of `record_count` in the header.
-const RECORD_COUNT_AT: u64 = 16;
+/// Bit of [`LobRecord::aux_flags`] set on a cancel whose order is replaced by the
+/// `Add` in the next record. The other bits of a cancel are reserved and ignored.
+pub const AUX_REPLACED: u8 = 1;
+
+/// Bit of [`TapeMeta::flags`] set on tapes of [`TapeFlow::VenueDeltas`]. The
+/// other bits are reserved: write 0. Readers pass them through.
+pub const FLAG_VENUE_DELTAS: u16 = 1;
+
 /// `record_count` of a tape whose writer never finished. No file is that long,
 /// so readers refuse it.
 const UNFINISHED: u64 = u64::MAX;
+/// Where `record_count` is in an encoded header.
+const RECORD_COUNT_OFFSET: u64 = 16;
 
 /// Why a tape could not be read or written.
 #[derive(Debug)]
@@ -99,6 +134,9 @@ pub enum TapeError {
     InvalidStp(u8),
     /// Undefined system event code.
     InvalidEventCode(u8),
+    /// A [`TapeEvent::Replaced`] without the `Add` that must follow it at the
+    /// same time. Only noticed by consumers that apply the two as one.
+    UnpairedReplacement,
 }
 
 impl fmt::Display for TapeError {
@@ -111,7 +149,17 @@ impl fmt::Display for TapeError {
             Self::BadMagic(found) => {
                 write!(f, "not a .lob tape: magic is \"{}\"", found.escape_ascii())
             }
-            Self::UnsupportedVersion(found) => write!(f, "unsupported tape version {found}"),
+            Self::UnsupportedVersion(1) => f.write_str(
+                "tape has format version 1, which predates the flow flag and does not say \
+                 whether its commands are to be matched; convert it again from ITCH, or \
+                 generate it again",
+            ),
+            Self::UnsupportedVersion(found) => {
+                write!(
+                    f,
+                    "unsupported tape version {found}, only {VERSION} can be read"
+                )
+            }
             Self::BadRecordSize(found) => {
                 write!(f, "record size is {found}, expected {RECORD_SIZE}")
             }
@@ -132,6 +180,9 @@ impl fmt::Display for TapeError {
             Self::InvalidTif(found) => write!(f, "invalid time in force {found}"),
             Self::InvalidStp(found) => write!(f, "invalid self-trade prevention mode {found}"),
             Self::InvalidEventCode(found) => write!(f, "invalid system event code {found}"),
+            Self::UnpairedReplacement => f.write_str(
+                "cancel is marked as a replacement, but no add at the same time follows",
+            ),
         }
     }
 }
@@ -151,10 +202,25 @@ impl From<io::Error> for TapeError {
     }
 }
 
+/// What the commands of a tape, or of another stream of events, mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TapeFlow {
+    /// Orders on their way to an exchange. Replaying means matching them, with
+    /// [`OrderBook::process`](lob_core::OrderBook::process); that is where the
+    /// trades come from. Synthetic tapes are of this kind.
+    Orders,
+    /// What a venue reports to have happened to its book. Matching is over:
+    /// trades are on the tape as [`TradeMark`]s (if it was written with them), and orders that lock or cross
+    /// the book rest there. Replaying means recording them, with
+    /// [`OrderBook::apply_delta`](lob_core::OrderBook::apply_delta). Tapes
+    /// converted from ITCH are of this kind.
+    VenueDeltas,
+}
+
 /// The descriptive header fields, chosen by whoever writes a tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TapeMeta {
-    /// No flags are defined in version 1. Write 0; readers pass it through.
+    /// 0 or [`FLAG_VENUE_DELTAS`]; see [`flow`](Self::flow).
     pub flags: u16,
     /// Size of one price tick in units of 10⁻⁹ of the currency (a cent is
     /// 10 000 000), or 0 if unspecified.
@@ -163,6 +229,19 @@ pub struct TapeMeta {
     pub symbol: Symbol,
     /// Seed of a synthetic feed; 0 for real ones.
     pub seed: u64,
+}
+
+impl TapeMeta {
+    /// What the commands on the tape mean, according to `flags`.
+    #[inline]
+    #[must_use]
+    pub const fn flow(&self) -> TapeFlow {
+        if self.flags & FLAG_VENUE_DELTAS != 0 {
+            TapeFlow::VenueDeltas
+        } else {
+            TapeFlow::Orders
+        }
+    }
 }
 
 /// First 64 bytes of a tape, laid out as in the file.
@@ -265,16 +344,21 @@ impl TapeHeader {
             .first_chunk()
             .ok_or(TapeError::TruncatedHeader { len: tape.len() })?;
         let header = Self::from_bytes(bytes)?;
-        let expected = header
+        header.check_len(tape.len() as u64)?;
+        Ok(header)
+    }
+
+    /// Checks that a tape with this header is `actual` bytes long.
+    pub(crate) fn check_len(&self, actual: u64) -> Result<(), TapeError> {
+        let expected = self
             .record_count
             .checked_mul(RECORD_SIZE as u64)
             .and_then(|n| n.checked_add(HEADER_SIZE as u64))
-            .ok_or(TapeError::RecordCountOverflow(header.record_count))?;
-        let actual = tape.len() as u64;
+            .ok_or(TapeError::RecordCountOverflow(self.record_count))?;
         if expected != actual {
             return Err(TapeError::LengthMismatch { expected, actual });
         }
-        Ok(header)
+        Ok(())
     }
 }
 
@@ -300,13 +384,24 @@ pub struct TradeMark {
 /// A decoded [`LobRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TapeEvent {
-    /// Input for [`OrderBook::process`](lob_core::OrderBook::process).
+    /// Input for [`OrderBook::process`](lob_core::OrderBook::process) or
+    /// [`OrderBook::apply_delta`](lob_core::OrderBook::apply_delta), depending
+    /// on the [`TapeFlow`].
     Command {
         /// Time of the command. When encoding, this one is stored and the
         /// timestamp inside `command` is ignored; decoding sets both.
         timestamp: Timestamp,
         /// The command.
         command: Command,
+    },
+    /// A cancel, because the order is replaced by the one that the next event
+    /// adds. [`command`](Self::command) returns it as an ordinary cancel. See the
+    /// [module docs](self#replacements).
+    Replaced {
+        /// Time of the replacement.
+        timestamp: Timestamp,
+        /// The order that is replaced.
+        order_id: OrderId,
     },
     /// An execution; not a command.
     TradeMark(TradeMark),
@@ -325,7 +420,9 @@ impl TapeEvent {
     #[must_use]
     pub const fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Command { timestamp, .. } | Self::SystemEvent { timestamp, .. } => *timestamp,
+            Self::Command { timestamp, .. }
+            | Self::Replaced { timestamp, .. }
+            | Self::SystemEvent { timestamp, .. } => *timestamp,
             Self::TradeMark(mark) => mark.timestamp,
         }
     }
@@ -336,6 +433,9 @@ impl TapeEvent {
     pub const fn command(&self) -> Option<Command> {
         match self {
             Self::Command { command, .. } => Some(*command),
+            Self::Replaced { order_id, .. } => Some(Command::Cancel {
+                order_id: *order_id,
+            }),
             Self::TradeMark(_) | Self::SystemEvent { .. } => None,
         }
     }
@@ -461,6 +561,12 @@ impl LobRecord {
                 stp,
                 timestamp,
             }),
+            KIND_CANCEL if self.aux_flags & AUX_REPLACED != 0 => {
+                return Ok(TapeEvent::Replaced {
+                    timestamp,
+                    order_id,
+                })
+            }
             KIND_CANCEL => Command::Cancel { order_id },
             KIND_MODIFY => Command::Modify {
                 order_id,
@@ -526,6 +632,12 @@ impl From<TapeEvent> for LobRecord {
                     ..base
                 },
             },
+            TapeEvent::Replaced { order_id, .. } => Self {
+                kind: KIND_CANCEL,
+                order_id: order_id.0,
+                aux_flags: AUX_REPLACED,
+                ..base
+            },
             TapeEvent::TradeMark(mark) => Self {
                 kind: KIND_TRADE_MARK,
                 order_id: mark.order_id.0,
@@ -547,14 +659,15 @@ impl From<TapeEvent> for LobRecord {
 /// Writes a tape record by record.
 ///
 /// The record count is only known at the end, so [`finish`](Self::finish) goes
-/// back and fills it in. A tape that was not finished is refused by every
-/// reader. Each record is a separate small write; use a [`BufWriter`] unless
+/// back and completes the header, the record count last. Until that is written,
+/// every reader refuses the tape. Each record is a separate small write; use a [`BufWriter`] unless
 /// the output is in memory.
 #[derive(Debug)]
 pub struct TapeWriter<W: Write + Seek> {
     out: W,
     /// Position of the header in `out`.
     start: u64,
+    meta: TapeMeta,
     records: u64,
 }
 
@@ -580,6 +693,7 @@ impl<W: Write + Seek> TapeWriter<W> {
         Ok(Self {
             out,
             start,
+            meta,
             records: 0,
         })
     }
@@ -604,6 +718,12 @@ impl<W: Write + Seek> TapeWriter<W> {
         self.write_record(&LobRecord::from(event))
     }
 
+    /// Changes the ticker in the header, for when it is only known after the
+    /// first records.
+    pub fn set_symbol(&mut self, symbol: Symbol) {
+        self.meta.symbol = symbol;
+    }
+
     /// Records written so far.
     #[must_use]
     pub fn records_written(&self) -> u64 {
@@ -613,15 +733,31 @@ impl<W: Write + Seek> TapeWriter<W> {
     /// Completes the header, flushes, and returns the output positioned at the
     /// end of the tape.
     ///
+    /// The records and the descriptive fields are written and flushed before the
+    /// record count, which is what makes the tape valid. So whatever fails before
+    /// leaves an output that readers refuse, and so does a count that is only
+    /// written in part.
+    ///
     /// # Errors
-    /// [`TapeError::Io`]. The tape is then unusable.
+    /// [`TapeError::Io`]. The output must then be discarded. If the very last
+    /// steps are what failed, flushing the count and returning to the end, it can
+    /// be a valid tape all the same: a [`Write`] cannot take back what it has
+    /// passed on. Nor does flushing make a file durable, or keep the operating
+    /// system from writing back the count first if the machine crashes. Callers
+    /// that need all or nothing should write to a temporary file and rename it.
     pub fn finish(mut self) -> Result<W, TapeError> {
         let end = self.out.stream_position()?;
-        self.out
-            .seek(SeekFrom::Start(self.start + RECORD_COUNT_AT))?;
-        self.out.write_all(&self.records.to_le_bytes())?;
-        self.out.seek(SeekFrom::Start(end))?;
+        self.out.seek(SeekFrom::Start(self.start))?;
+        let unfinished = TapeHeader::new(self.meta, UNFINISHED);
+        self.out.write_all(&unfinished.to_bytes())?;
         self.out.flush()?;
+        // Little-endian, so the byte that makes `UNFINISHED` impossibly large is
+        // the last one to go.
+        let count = self.start + RECORD_COUNT_OFFSET;
+        self.out.seek(SeekFrom::Start(count))?;
+        self.out.write_all(&self.records.to_le_bytes())?;
+        self.out.flush()?;
+        self.out.seek(SeekFrom::Start(end))?;
         Ok(self.out)
     }
 }
@@ -662,6 +798,20 @@ impl<'a> TapeView<'a> {
         &self.header
     }
 
+    /// What the commands on the tape mean.
+    #[inline]
+    #[must_use]
+    pub fn flow(&self) -> TapeFlow {
+        self.header.meta().flow()
+    }
+
+    /// The encoded records, without the header.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.records
+    }
+
     /// Number of records.
     #[inline]
     #[must_use]
@@ -698,6 +848,7 @@ impl<'a> TapeView<'a> {
     pub fn iter(&self) -> TapeIter<'a> {
         TapeIter {
             records: self.records,
+            flow: self.flow(),
         }
     }
 }
@@ -713,10 +864,22 @@ impl<'a> IntoIterator for TapeView<'a> {
 
 /// Iterator over the events of a tape. Never allocates.
 ///
+/// Yields one event per record, so a replacement comes as two.
+///
 /// Records have a fixed size, so iteration can go on after an invalid one.
 #[derive(Debug, Clone)]
 pub struct TapeIter<'a> {
     records: &'a [u8],
+    flow: TapeFlow,
+}
+
+impl TapeIter<'_> {
+    /// What the commands on the tape mean.
+    #[inline]
+    #[must_use]
+    pub fn flow(&self) -> TapeFlow {
+        self.flow
+    }
 }
 
 impl Iterator for TapeIter<'_> {

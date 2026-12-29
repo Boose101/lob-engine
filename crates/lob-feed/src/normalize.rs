@@ -10,14 +10,15 @@ use lob_core::{
     Command, NewOrder, OrderId, Price, Qty, Side, StpMode, TimeInForce, Timestamp, TraderId,
 };
 
-use crate::itch::{ItchBody, ItchMessage, ParseError, Symbol};
+use crate::itch::{ItchBody, ItchMessage, ParseError, Security, Symbol};
 use crate::tape::{TapeEvent, TradeMark};
 
 /// Settings of an [`ItchNormalizer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItchConfig {
-    /// Keep only this ticker. `None` keeps every security; their orders then
-    /// share one stream, which is rarely what a single book wants.
+    /// Keep only this ticker. `None` is for input about a single security,
+    /// whichever it is: a second one is refused with
+    /// [`ParseError::MultipleSymbols`], since one stream describes one book.
     pub symbol: Option<Symbol>,
     /// Tick size in units of $0.0001: 1 keeps full ITCH precision, 100 makes a
     /// tick one cent. Must not be 0.
@@ -27,7 +28,7 @@ pub struct ItchConfig {
 }
 
 impl Default for ItchConfig {
-    /// Every security, full precision, with trade marks.
+    /// The only security there is, full precision, with trade marks.
     fn default() -> Self {
         Self {
             symbol: None,
@@ -66,6 +67,9 @@ pub struct ParseStats {
 ///
 /// Locate codes are assigned daily, so a ticker is resolved through the Stock
 /// Directory messages at the start of the session.
+///
+/// This only answers which messages to keep. Refusing input about several
+/// securities is up to the [`ItchNormalizer`].
 #[derive(Debug, Clone)]
 pub struct SymbolFilter {
     symbol: Option<Symbol>,
@@ -74,7 +78,8 @@ pub struct SymbolFilter {
 }
 
 impl SymbolFilter {
-    /// Selects every locate code.
+    /// Selects every locate code. For callers that keep the securities apart
+    /// themselves; an [`ItchNormalizer`] never does this.
     #[must_use]
     pub fn all() -> Self {
         Self {
@@ -104,6 +109,10 @@ impl SymbolFilter {
             *word &= !bit;
         }
         matches
+    }
+
+    fn select(&mut self, stock_locate: u16) {
+        self.selected[usize::from(stock_locate >> 6)] |= 1 << (stock_locate & 63);
     }
 
     /// Whether messages with this locate code should be kept.
@@ -179,17 +188,49 @@ struct Live {
 /// | `X`     | `Modify` to the shares left, or `Cancel` if none are |
 /// | `E` `C` | [`TradeMark`] if enabled, then as for `X` |
 /// | `D`     | `Cancel` |
-/// | `U`     | `Cancel` of the original, then `Add` of the replacement |
+/// | `U`     | [`TapeEvent::Replaced`] for the original, then `Add` of the replacement |
 /// | `S`     | [`TapeEvent::SystemEvent`] |
 ///
 /// A `Modify` keeps the order's price and never increases its quantity, so the
 /// book preserves its priority. Taking more shares than are left counts as
 /// taking all of them; the trade mark still reports the shares in the message.
+///
+/// The commands are [`TapeFlow::VenueDeltas`](crate::TapeFlow::VenueDeltas):
+/// reports to be recorded with
+/// [`OrderBook::apply_delta`](lob_core::OrderBook::apply_delta), not orders to
+/// be matched. The two events of a `U` have the same timestamp and nothing
+/// between them, and both are checked before the first is produced. So a replay
+/// never loses the original without getting the replacement, and can apply both
+/// as the single change they are.
+///
+/// # Without a configured ticker
+///
+/// The first security seen, be it in a Stock Directory message or an order
+/// message, is the one. The first message about another one fails with
+/// [`ParseError::MultipleSymbols`]. Securities are told apart by their locate
+/// code, and a further locate code counts as the same security only if the
+/// directory gives it the same ticker.
+///
+/// # Tickers
+///
+/// The ticker is the configured one, or else the first that a directory entry or
+/// an add gives for the security. Every later one for the same locate code must
+/// agree: input in which it does not is stitched together or damaged, and would
+/// mix two securities in one book. This fails with
+/// [`ParseError::MultipleSymbols`], or [`ParseError::SymbolMismatch`] if a ticker
+/// is configured. A blank ticker in an add says nothing and is accepted.
 #[derive(Debug, Clone)]
 pub struct ItchNormalizer {
     tick_divisor: u32,
     trade_marks: bool,
     filter: SymbolFilter,
+    /// Whether the input decides which security is kept.
+    single: bool,
+    /// The security that is kept, once the input has mentioned it.
+    security: Option<Security>,
+    /// Its ticker, whoever told it: the configuration, the directory or an add.
+    /// Blank if unknown.
+    ticker: Symbol,
     live: HashMap<u64, Live, BuildHasherDefault<OrderRefHasher>>,
     stats: ParseStats,
 }
@@ -206,9 +247,12 @@ impl ItchNormalizer {
         Ok(Self {
             tick_divisor: config.tick_divisor,
             trade_marks: config.trade_marks,
-            filter: config
-                .symbol
-                .map_or_else(SymbolFilter::all, SymbolFilter::symbol),
+            // Without a ticker, nothing is selected until the first security
+            // shows up.
+            filter: SymbolFilter::symbol(config.symbol.unwrap_or_default()),
+            single: config.symbol.is_none(),
+            security: None,
+            ticker: config.symbol.unwrap_or_default(),
             live: HashMap::default(),
             stats: ParseStats::default(),
         })
@@ -218,6 +262,14 @@ impl ItchNormalizer {
     #[must_use]
     pub fn stats(&self) -> ParseStats {
         self.stats
+    }
+
+    /// The security whose orders are kept, once the input has mentioned it. Its
+    /// ticker is the one in the directory: that of an add is only used to detect
+    /// contradictions, and is not reported here.
+    #[must_use]
+    pub fn security(&self) -> Option<Security> {
+        self.security
     }
 
     /// Number of orders currently live.
@@ -247,11 +299,27 @@ impl ItchNormalizer {
     /// * [`ParseError::InvalidOrderRef`], [`ParseError::DuplicateOrderRef`] or
     ///   [`ParseError::ZeroShares`] if `A`, `F` or `U` would add an order that
     ///   the book must reject. A `U` may reuse the reference it replaces.
+    /// * [`ParseError::MultipleSymbols`] if no ticker is configured and the
+    ///   message is about another security than those before, by its locate code
+    ///   or its ticker.
+    /// * [`ParseError::SymbolMismatch`] if a ticker is configured and a message
+    ///   gives its locate code another one.
     ///
     /// Messages that are filtered out, or refer to an unknown order, are
     /// counted without looking at their other fields.
     #[inline]
     pub fn normalize(&mut self, message: &ItchMessage) -> Result<Normalized, ParseError> {
+        if self.single && !self.filter.is_selected(message.stock_locate) {
+            self.select_first(message)?;
+        }
+        // The only call, and nothing after it: this keeps the table lookups
+        // inlined and the large result from being copied.
+        self.apply(message)
+    }
+
+    /// Normalizes a message, given which securities are selected.
+    #[inline(always)]
+    fn apply(&mut self, message: &ItchMessage) -> Result<Normalized, ParseError> {
         let at = message.timestamp;
         let out = match message.body {
             ItchBody::Skipped { .. } => {
@@ -266,8 +334,7 @@ impl ItchNormalizer {
                 })
             }
             ItchBody::StockDirectory { symbol } => {
-                let selected = self.filter.observe(message.stock_locate, symbol);
-                self.stats.directory_matches += u64::from(selected);
+                self.directory_entry(message.stock_locate, symbol)?;
                 Normalized::default()
             }
             _ if !self.filter.is_selected(message.stock_locate) => {
@@ -278,14 +345,21 @@ impl ItchNormalizer {
                 order_ref,
                 side,
                 shares,
+                symbol,
                 price4,
                 ..
             } => {
+                if symbol != self.ticker {
+                    self.check_ticker(message.stock_locate, symbol)?;
+                }
                 let live = self.new_order(order_ref, side, shares, price4)?;
                 match self.live.entry(order_ref) {
                     Entry::Occupied(_) => return Err(ParseError::DuplicateOrderRef(order_ref)),
                     Entry::Vacant(entry) => entry.insert(live),
                 };
+                if self.ticker == Symbol::NONE && !symbol.is_blank() {
+                    self.ticker = symbol;
+                }
                 self.stats.commands += 1;
                 Normalized::one(add(at, order_ref, live))
             }
@@ -327,7 +401,10 @@ impl ItchNormalizer {
                     self.stats.commands += 2;
                     Normalized {
                         events: [
-                            Some(cancel(at, orig_order_ref)),
+                            Some(TapeEvent::Replaced {
+                                timestamp: at,
+                                order_id: OrderId(orig_order_ref),
+                            }),
                             Some(add(at, new_order_ref, live)),
                         ],
                     }
@@ -336,6 +413,114 @@ impl ItchNormalizer {
         };
         self.stats.messages += 1;
         Ok(out)
+    }
+
+    /// Learns which security a locate code stands for.
+    #[cold]
+    fn directory_entry(&mut self, stock_locate: u16, symbol: Symbol) -> Result<(), ParseError> {
+        let entry = Security {
+            stock_locate,
+            symbol,
+        };
+        if self.single {
+            if let Some(first) = self.security {
+                let same = if self.ticker == Symbol::NONE {
+                    first.stock_locate == stock_locate
+                } else {
+                    self.ticker == symbol
+                };
+                if !same {
+                    return Err(self.conflict(entry));
+                }
+            }
+            self.filter.select(stock_locate);
+        } else {
+            // Going on without the locate code would strand its live orders.
+            if symbol != self.ticker && self.filter.is_selected(stock_locate) {
+                return Err(self.conflict(entry));
+            }
+            if !self.filter.observe(stock_locate, symbol) {
+                return Ok(());
+            }
+        }
+        if self.security.is_none_or(|s| s.symbol == Symbol::NONE) {
+            self.security = Some(entry);
+        }
+        if self.ticker == Symbol::NONE && !symbol.is_blank() {
+            self.ticker = symbol;
+        }
+        self.stats.directory_matches += 1;
+        Ok(())
+    }
+
+    /// Checks the ticker in an add for the security that is kept.
+    #[cold]
+    #[inline(never)]
+    fn check_ticker(&self, stock_locate: u16, symbol: Symbol) -> Result<(), ParseError> {
+        if self.ticker == Symbol::NONE || symbol.is_blank() {
+            return Ok(());
+        }
+        Err(self.conflict(Security {
+            stock_locate,
+            symbol,
+        }))
+    }
+
+    /// The error for a message about `found` instead of the security that is kept.
+    fn conflict(&self, found: Security) -> ParseError {
+        match self.security {
+            Some(first) if self.single => ParseError::MultipleSymbols {
+                first: Security {
+                    symbol: self.ticker,
+                    ..first
+                },
+                second: found,
+            },
+            _ => ParseError::SymbolMismatch {
+                expected: self.ticker,
+                found,
+            },
+        }
+    }
+
+    /// Without a configured ticker, looks at a message whose locate code is not
+    /// selected. An order message is either one too many, which is an error, or
+    /// the first of all: then its security is selected.
+    #[cold]
+    #[inline(never)]
+    fn select_first(&mut self, message: &ItchMessage) -> Result<(), ParseError> {
+        let stock_locate = message.stock_locate;
+        let symbol = match message.body {
+            ItchBody::SystemEvent { .. }
+            | ItchBody::StockDirectory { .. }
+            | ItchBody::Skipped { .. } => return Ok(()),
+            ItchBody::AddOrder { symbol, .. } => symbol,
+            _ => Symbol::NONE,
+        };
+        if self.security.is_some() {
+            return Err(self.conflict(Security {
+                stock_locate,
+                symbol,
+            }));
+        }
+        // An invalid message must not settle the matter. There are no live
+        // orders yet, so this is all that can be wrong with one.
+        if let ItchBody::AddOrder {
+            order_ref,
+            side,
+            shares,
+            price4,
+            ..
+        } = message.body
+        {
+            self.new_order(order_ref, side, shares, price4)?;
+        }
+        self.filter.select(stock_locate);
+        self.security = Some(Security {
+            stock_locate,
+            symbol: Symbol::NONE,
+        });
+        Ok(())
     }
 
     /// Takes `shares` off a live order. `execution` holds the price, if it is

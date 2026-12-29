@@ -57,6 +57,30 @@ run = le.run_backtest(
 run.final_pnl_ticks, run.fill_count
 ```
 
+To replay NASDAQ data, convert it to a tape once:
+
+```python
+le.convert_itch_to_tape("day.itch", "aapl.lob", symbol="AAPL", tick_divisor=100)
+trades = le.replay_tape("aapl.lob")
+```
+
+A tape describes one security. `symbol` may be left out only if the input is about
+a single one; otherwise the conversion fails with `FeedParseError`. It also does if
+two tickers appear under the same locate code. Converted tapes
+say what happened at the exchange and are replayed without matching, so the book
+can be locked or crossed at times, with a `spread_ticks` of 0 or below. During such
+times a backtest does not let the strategy trade against the quotes: arriving
+orders rest, or are canceled or refused if they may not. The `flow` of a result
+says how its tape was replayed, `"venue_deltas"` or `"orders"`.
+
+This distinction came with version 2 of the tape format. Tapes of version 1 are
+refused with `TapeFormatError`: convert them again from ITCH, or generate them again.
+
+The Python functions read their input files, which must be regular files, into
+memory. In Rust,
+`OwnedTapeReader` does the same, and `MmapTapeReader` maps a tape instead; its
+`open` is `unsafe`, because the file must not change while it is mapped.
+
 Plain `cargo` builds do not need Python: the PyO3 bindings in `lob-py` are
 compiled only with the `extension-module` feature, which maturin enables. To
 check them from cargo, run:

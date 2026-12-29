@@ -154,6 +154,14 @@ fn cancel_event(id: u64) -> TapeEvent {
     }
 }
 
+/// The first half of a replacement.
+fn replaced_event(id: u64) -> TapeEvent {
+    TapeEvent::Replaced {
+        timestamp: TS,
+        order_id: OrderId(id),
+    }
+}
+
 fn modify_event(id: u64, qty: u64, price: i64) -> TapeEvent {
     TapeEvent::Command {
         timestamp: TS,
@@ -412,7 +420,7 @@ fn life_of_an_order() {
     );
     assert_eq!(
         events(&mut n, &replace(1, 2, 60, 5_100)),
-        [cancel_event(1), add_event(2, Side::Bid, 60, 5_100)]
+        [replaced_event(1), add_event(2, Side::Bid, 60, 5_100)]
     );
     assert_eq!(events(&mut n, &delete(2)), [cancel_event(2)]);
     assert_eq!(n.live_orders(), 0);
@@ -516,7 +524,7 @@ fn errors_leave_the_state_alone() {
     // Reusing the replaced reference is unambiguous.
     assert_eq!(
         events(&mut n, &replace(1, 1, 5, 5_100)),
-        [cancel_event(1), add_event(1, Side::Bid, 5, 51)]
+        [replaced_event(1), add_event(1, Side::Bid, 5, 51)]
     );
 }
 
@@ -577,7 +585,273 @@ fn symbol_filter_follows_the_directory() {
     assert!(SymbolFilter::all().is_selected(u16::MAX));
 }
 
+fn at_locate(mut message: Vec<u8>, locate: u16) -> Vec<u8> {
+    message[1..3].copy_from_slice(&locate.to_be_bytes());
+    message
+}
+
+fn security(stock_locate: u16, symbol: &[u8; 8]) -> Security {
+    Security {
+        stock_locate,
+        symbol: Symbol(*symbol),
+    }
+}
+
+const NONE: [u8; 8] = Symbol::NONE.0;
+
+#[test]
+fn a_second_security_is_refused_without_a_symbol() {
+    const OTHER: u16 = LOCATE + 1;
+    let msft = || directory(OTHER, b"MSFT    ");
+    let aapl = || directory(LOCATE, b"AAPL    ");
+    let order = || add(1, b'B', 1, 1);
+    let by_directory = security(LOCATE, b"AAPL    ");
+    let by_order = security(LOCATE, &NONE);
+    let msft_entry = security(OTHER, b"MSFT    ");
+    for (before, message, first, second) in [
+        (vec![aapl()], msft(), by_directory, msft_entry),
+        // Order messages have a locate code, and adds also a ticker.
+        (
+            vec![aapl()],
+            at_locate(add(2, b'B', 1, 1), OTHER),
+            by_directory,
+            security(OTHER, b"AAPL    "),
+        ),
+        (
+            vec![aapl()],
+            at_locate(delete(1), OTHER),
+            by_directory,
+            security(OTHER, &NONE),
+        ),
+        // Without a directory entry, the first locate code counts.
+        (vec![order()], msft(), by_order, msft_entry),
+        (
+            vec![order()],
+            at_locate(executed(1, 1), OTHER),
+            by_order,
+            security(OTHER, &NONE),
+        ),
+        // The entry may come later.
+        (vec![order(), aapl()], msft(), by_directory, msft_entry),
+        // A locate code that changes its meaning.
+        (
+            vec![aapl()],
+            directory(LOCATE, b"MSFT    "),
+            by_directory,
+            security(LOCATE, b"MSFT    "),
+        ),
+    ] {
+        let mut n = normalizer(ItchConfig::default());
+        for message in &before {
+            n.process(message).unwrap();
+        }
+        assert_eq!(n.security(), Some(first));
+        let stats = n.stats();
+        // The error knows the ticker even if only an add has given it.
+        let named = security(LOCATE, b"AAPL    ");
+        let error = ParseError::MultipleSymbols {
+            first: named,
+            second,
+        };
+        assert_eq!(n.process(&message), Err(error));
+        assert_eq!((n.stats(), n.security()), (stats, Some(first)));
+        // The first security goes on.
+        assert_eq!(events(&mut n, &add(9, b'S', 1, 5)).len(), 1);
+    }
+}
+
+#[test]
+fn what_belongs_to_no_order_does_not_choose_the_security() {
+    let mut n = normalizer(ItchConfig::default());
+    n.process(&system(b'O')).unwrap();
+    n.process(&at_locate(skipped(b'H', 25), 77)).unwrap();
+    // An invalid message does not either.
+    let invalid = at_locate(add(0, b'B', 1, 1), 78);
+    assert_eq!(n.process(&invalid), Err(ParseError::InvalidOrderRef));
+    assert_eq!(n.security(), None);
+    n.process(&add(1, b'B', 1, 1)).unwrap();
+    assert_eq!(n.security(), Some(security(LOCATE, &NONE)));
+    n.process(&at_locate(skipped(b'H', 25), 77)).unwrap();
+    // The same ticker under another locate code is the same security.
+    n.process(&directory(LOCATE, b"AAPL    ")).unwrap();
+    n.process(&directory(LOCATE + 1, b"AAPL    ")).unwrap();
+    let relisted = at_locate(add(2, b'B', 1, 1), LOCATE + 1);
+    assert_eq!(events(&mut n, &relisted).len(), 1);
+    assert_eq!(n.stats().directory_matches, 2);
+}
+
+/// `message`, an add, for another ticker under the same locate code.
+fn with_ticker(mut message: Vec<u8>, ticker: &[u8; 8]) -> Vec<u8> {
+    message[24..32].copy_from_slice(ticker);
+    message
+}
+
+#[test]
+fn a_second_ticker_under_the_same_locate_code_is_refused() {
+    const LOCATE: u16 = 42;
+    let order = |id, ticker| at_locate(with_ticker(add(id, b'B', 1, 1), ticker), LOCATE);
+    let entry = |ticker| directory(LOCATE, ticker);
+    let (aapl, msft) = (b"AAPL    ", b"MSFT    ");
+    let mut attributed = order(2, msft);
+    attributed[0] = b'F';
+    attributed.extend(b"GSCO");
+    let without = [
+        (vec![entry(aapl)], order(2, msft)),
+        (vec![entry(aapl), order(1, aapl)], attributed),
+        (vec![order(1, aapl)], order(2, msft)),
+        (vec![order(1, aapl)], entry(msft)),
+        // The first message gives no ticker, the second does.
+        (
+            vec![at_locate(delete(9), LOCATE), order(1, aapl)],
+            order(2, msft),
+        ),
+        (vec![order(1, b"        "), order(2, aapl)], order(3, msft)),
+    ];
+    let multiple = ParseError::MultipleSymbols {
+        first: security(LOCATE, aapl),
+        second: security(LOCATE, msft),
+    };
+    let with = [
+        (vec![entry(aapl)], order(1, msft)),
+        (vec![entry(aapl), order(1, aapl)], entry(msft)),
+    ];
+    let mismatch = ParseError::SymbolMismatch {
+        expected: Symbol(*aapl),
+        found: security(LOCATE, msft),
+    };
+    let cases = without.into_iter().map(|case| (None, case, multiple));
+    let configured = with
+        .into_iter()
+        .map(|case| (Some(Symbol(*aapl)), case, mismatch));
+    for (symbol, (before, message), error) in cases.chain(configured) {
+        let mut n = normalizer(ItchConfig {
+            symbol,
+            ..ItchConfig::default()
+        });
+        for message in &before {
+            n.process(message).unwrap();
+        }
+        let state = (n.stats(), n.security(), n.live_orders());
+        assert_eq!(n.process(&message), Err(error));
+        assert_eq!((n.stats(), n.security(), n.live_orders()), state);
+        // Without a trace: the right ticker still goes on, a blank one too.
+        assert_eq!(events(&mut n, &order(8, aapl)).len(), 1);
+        assert_eq!(events(&mut n, &order(9, b"        ")).len(), 1);
+    }
+    let text = mismatch.to_string();
+    assert!(text.contains("AAPL") && text.contains("MSFT (stock locate 42)"));
+}
+
+#[test]
+fn an_invalid_add_does_not_settle_the_ticker() {
+    let mut n = normalizer(ItchConfig::default());
+    n.process(&delete(9)).unwrap();
+    let invalid = with_ticker(add(1, b'B', 0, 1), b"MSFT    ");
+    assert_eq!(
+        n.process(&invalid),
+        Err(ParseError::ZeroShares { order_ref: 1 })
+    );
+    assert_eq!(events(&mut n, &add(1, b'B', 1, 1)).len(), 1);
+    // Known from the add, the ticker also identifies a further locate code.
+    n.process(&directory(LOCATE + 1, b"AAPL    ")).unwrap();
+    assert_eq!(n.stats().directory_matches, 1);
+}
+
 // Conversion
+
+fn convert(
+    session: &[Vec<u8>],
+    symbol: Option<&str>,
+) -> (Result<ParseStats, ConvertError>, Vec<u8>) {
+    let config = ItchConfig {
+        symbol: symbol.map(|ticker| Symbol::new(ticker).unwrap()),
+        ..ItchConfig::default()
+    };
+    let mut out = Cursor::new(Vec::new());
+    let result = convert_itch_to_tape(&framed(session), &config, &mut out);
+    (result, out.into_inner())
+}
+
+#[test]
+fn one_security_converts_the_same_with_and_without_a_symbol() {
+    let session = [
+        system(b'O'),
+        directory(LOCATE, b"AAPL    "),
+        add(1, b'B', 100, 1_000_000),
+        add(2, b'S', 100, 1_000_100),
+        executed(1, 40),
+        replace(2, 3, 50, 1_000_200),
+        system(b'C'),
+    ];
+    let (with, expected) = convert(&session, Some("AAPL"));
+    let (without, tape) = convert(&session, None);
+    assert_eq!(with.unwrap(), without.unwrap());
+    assert_eq!(tape, expected);
+    let view = TapeView::from_bytes(&tape).unwrap();
+    assert_eq!(view.header().meta().symbol.to_string(), "AAPL");
+    assert_eq!(view.flow(), TapeFlow::VenueDeltas);
+
+    // Without the directory entry there is no ticker to record.
+    let (without, tape) = convert(&session[2..], None);
+    assert_eq!(without.unwrap().commands, 5);
+    let view = TapeView::from_bytes(&tape).unwrap();
+    assert_eq!(view.header().meta().symbol, Symbol::NONE);
+}
+
+#[test]
+fn several_securities_need_a_symbol() {
+    let msft = |message| at_locate(message, LOCATE + 1);
+    let msft_add = with_ticker(add(2, b'S', 100, 500_000), b"MSFT    ");
+    let session = [
+        directory(LOCATE, b"AAPL    "),
+        directory(LOCATE + 1, b"MSFT    "),
+        add(1, b'B', 100, 1_000_000),
+        msft(msft_add),
+        executed(1, 40),
+        msft(delete(2)),
+    ];
+    let (result, tape) = convert(&session, None);
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error,
+        ConvertError::Parse {
+            offset: 41,
+            error: ParseError::MultipleSymbols { .. }
+        }
+    ));
+    let message = error.to_string();
+    assert!(message.contains("AAPL") && message.contains("MSFT"));
+    // What was written is not a valid tape.
+    assert!(TapeView::from_bytes(&tape).is_err());
+
+    for (symbol, commands) in [("AAPL", 2), ("MSFT", 2)] {
+        let (result, tape) = convert(&session, Some(symbol));
+        let stats = result.unwrap();
+        assert_eq!((stats.commands, stats.filtered), (commands, 2));
+        let ids: Vec<_> = TapeView::from_bytes(&tape)
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event.unwrap().command() {
+                Some(Command::Add(order)) => Some(order.order_id.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [if symbol == "AAPL" { 1 } else { 2 }]);
+    }
+}
+
+#[test]
+fn a_symbol_that_is_not_listed_is_an_error() {
+    let session = [directory(LOCATE, b"AAPL    "), add(1, b'B', 1, 1)];
+    for session in [&session[..], &session[1..], &[]] {
+        let (result, tape) = convert(session, Some("APPL"));
+        assert!(matches!(result, Err(ConvertError::SymbolNotFound(s)) if s.to_string() == "APPL"));
+        assert!(TapeView::from_bytes(&tape).is_err());
+    }
+    // Listed, but without orders: nothing is wrong with that.
+    let (result, _) = convert(&session[..1], Some("AAPL"));
+    assert_eq!(result.unwrap().commands, 0);
+}
 
 #[test]
 fn converted_session_replays_into_a_book() {
@@ -692,6 +966,14 @@ fn any_message() -> impl Strategy<Value = Vec<u8>> {
         .prop_map(|((msg_type, len), mut raw, id, valid)| {
             raw.truncate(len);
             raw[0] = msg_type;
+            // One security, or a normalizer without a ticker refuses the rest.
+            raw[1..3].copy_from_slice(&LOCATE.to_be_bytes());
+            if msg_type == b'R' {
+                raw[11..19].copy_from_slice(b"AAPL    ");
+            }
+            if matches!(msg_type, b'A' | b'F') {
+                raw[24..32].copy_from_slice(b"AAPL    ");
+            }
             if valid {
                 // Small ids and valid enums, to get deep into the normalizer.
                 match msg_type {

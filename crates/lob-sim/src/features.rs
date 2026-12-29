@@ -5,14 +5,14 @@ use std::sync::Arc;
 use arrow_array::{FixedSizeListArray, Float64Array, RecordBatch};
 use arrow_buffer::{NullBuffer, NullBufferBuilder};
 use arrow_schema::{DataType, Field};
-use lob_core::{CapacityPolicy, Command, L2Level, OrderBook, Price, Qty, Side};
-use lob_feed::{TapeEvent, TapeView};
+use lob_core::{CapacityPolicy, L2Level, OrderBook, Price, Qty, Side};
+use lob_feed::{TapeFlow, TapeView};
 
 use crate::batch::{metadata, reserved, BatchBuilder};
 use crate::engine::{changes_book, is_unchanged_modify};
 use crate::error::SimError;
 use crate::replay::{new_book, suggest_base_price, DEFAULT_CAPACITY};
-use crate::source::ClockedSource;
+use crate::source::{ClockedSource, MarketEvent, Update};
 
 /// Largest number of levels per side.
 pub const MAX_DEPTH: usize = 256;
@@ -54,7 +54,9 @@ impl Default for FeatureConfig {
 pub struct FeatureReport {
     /// One row per sample.
     pub batch: Arc<RecordBatch>,
-    /// Events replayed.
+    /// Whether the tape's commands were matched or recorded.
+    pub flow: TapeFlow,
+    /// Records replayed.
     pub event_count: u64,
     /// Commands the book refused.
     pub rejected_commands: u64,
@@ -325,7 +327,7 @@ impl Extractor {
 /// | `timestamp_ns` | `i64` | time of the event or grid point |
 /// | `bid_px`, `ask_px` | `i64` | best prices in ticks |
 /// | `bid_qty`, `ask_qty` | `u64` | quantities there, 0 if there is no price |
-/// | `spread_ticks` | `i64` | `ask_px - bid_px` |
+/// | `spread_ticks` | `i64` | `ask_px - bid_px`; 0 if locked, negative if crossed |
 /// | `midprice` | `f64` | `(bid_px + ask_px) / 2` |
 /// | `microprice` | `f64` | `(bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)` |
 /// | `ofi` | `[f64; K]` | order flow imbalance per level since the previous row |
@@ -336,6 +338,12 @@ impl Extractor {
 /// [`Price::INVALID`]. In rows where either side is empty, the spread is null
 /// too, and so are all `f64` columns, `ofi` as a whole; the values behind those
 /// nulls are NaN.
+///
+/// On a tape of venue deltas the book is recorded as reported, without matching,
+/// and can be locked or crossed for a while. Such rows are kept, and all formulas
+/// apply unchanged; filter on `spread_ticks > 0` to leave them out. An order and
+/// its replacement ([`TapeEvent::Replaced`](lob_feed::TapeEvent::Replaced)) are a
+/// single change, with one row and one contribution to the order flow.
 ///
 /// Order flow is measured level by level, not price by price. It adds up over
 /// all events between two rows. A level that does not exist counts as a price
@@ -371,39 +379,48 @@ pub fn extract_features(
     };
     let mut extractor = Extractor::new(config.depth, config.sample_interval_ns, rows)?;
     let mut events = Vec::with_capacity(1024);
+    let flow = tape.flow();
     let mut source = ClockedSource::new(tape.iter());
     let (mut event_count, mut rejected_commands, mut end) = (0, 0, 0);
     while let Some((now, event)) = source.next()? {
-        event_count += 1;
+        event_count += event.records();
         end = now;
         extractor.advance(now)?;
-        let TapeEvent::Command { command, .. } = event else {
+        let MarketEvent::Update(update) = event else {
             continue;
         };
-        if !apply(&mut book, command, &mut events, &mut rejected_commands) {
+        if !apply(
+            &mut book,
+            flow,
+            &update,
+            &mut events,
+            &mut rejected_commands,
+        ) {
             continue;
         }
         extractor.update(now, &book);
     }
     Ok(FeatureReport {
         batch: extractor.finish(end, config.level_columns, metadata(&tape.header().meta()))?,
+        flow,
         event_count,
         rejected_commands,
     })
 }
 
-/// Processes a command and returns whether the book changed.
+/// Applies an update and returns whether the book changed.
 #[inline]
 fn apply(
     book: &mut OrderBook,
-    command: Command,
+    flow: TapeFlow,
+    update: &Update,
     events: &mut Vec<lob_core::Event>,
     rejected: &mut u64,
 ) -> bool {
-    let unchanged = is_unchanged_modify(book, &command);
+    let unchanged = is_unchanged_modify(book, update);
     events.clear();
-    if book.process(command, events).is_err() {
-        *rejected += 1;
+    if update.apply(book, flow, events).is_err() {
+        *rejected += update.records();
         return false;
     }
     changes_book(events, unchanged)

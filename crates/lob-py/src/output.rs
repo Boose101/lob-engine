@@ -25,8 +25,9 @@ impl Drop for Temporary {
 /// Lets `write` fill a new file next to `path`, then renames it to `path`.
 ///
 /// A tape that is being replayed must never change. Replacing the directory
-/// entry leaves the old contents alone for whoever has them mapped, and a
-/// failure leaves an existing file as it was.
+/// entry leaves the old contents alone for whoever has them mapped or is still
+/// reading them, and a failure leaves an existing file as it was. Whatever `write`
+/// had written by then is deleted.
 pub(crate) fn replace_file<T>(
     path: &Path,
     write: impl FnOnce(BufWriter<File>) -> Result<T, JobError>,

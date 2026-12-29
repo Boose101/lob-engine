@@ -1,5 +1,6 @@
 """Arguments, errors, ITCH conversion and threading."""
 
+import os
 import struct
 import threading
 import time
@@ -131,12 +132,95 @@ def test_malformed_tapes(tmp_path):
         lob_engine.run_backtest,
     ]
     good = ref.write_tape(path, [ref.add(1, 1, ref.BID, 5, 5)]).read_bytes()
-    invalid_kind = ref.RECORD.pack(*ref.Record(1, kind=9))
+    invalid_kind = ref.pack(ref.Record(1, kind=9))
     for data in [b"", good[:63], b"X" + good[1:], good[:-1], good[:64] + invalid_kind]:
         path.write_bytes(data)
         for function in functions:
             with pytest.raises(lob_engine.TapeFormatError):
                 function(path)
+
+
+def test_version_1_tapes_are_refused(tmp_path):
+    """They do not say whether to match, so they must not be guessed at."""
+    records = [ref.add(1, 1, ref.BID, 5, 5)]
+    path = ref.write_tape(tmp_path / "old.lob", records, version=1)
+    for function in (
+        lob_engine.replay_tape,
+        lob_engine.extract_features,
+        lob_engine.run_backtest,
+    ):
+        with pytest.raises(lob_engine.TapeFormatError, match="version 1.*convert it again"):
+            function(path)
+
+
+def test_flow_decides_between_matching_and_recording(tmp_path):
+    records = [ref.add(1, 1, ref.ASK, 100, 5), ref.add(2, 2, ref.BID, 101, 8)]
+    for flags, flow, fills, resting in (
+        (0, "orders", 1, 1),
+        (ref.VENUE_DELTAS, "venue_deltas", 0, 2),
+    ):
+        path = ref.write_tape(tmp_path / f"{flow}.lob", records, flags)
+        replay = lob_engine.replay_tape(path)
+        assert (replay.flow, replay.fill_count, replay.resting_orders) == (flow, fills, resting)
+        assert lob_engine.extract_features(path).flow == flow
+        assert lob_engine.run_backtest(path).flow == flow
+
+
+def test_incomplete_replacement(tmp_path):
+    records = [ref.add(1, 1, ref.BID, 5, 5), *ref.replace(2, 1, 2, ref.BID, 6, 5)]
+    path = ref.write_tape(tmp_path / "t.lob", records, ref.VENUE_DELTAS)
+    assert len(lob_engine.extract_features(path)) == 2
+    ref.write_tape(path, records[:-1], ref.VENUE_DELTAS)
+    with pytest.raises(lob_engine.TapeFormatError, match="record 1.*replacement"):
+        lob_engine.replay_tape(path)
+
+
+def readers(tmp_path):
+    """The ways to pass an input file."""
+    return [
+        lob_engine.replay_tape,
+        lob_engine.extract_features,
+        lob_engine.run_backtest,
+        lambda path: lob_engine.convert_itch_to_tape(path, tmp_path / "out.lob"),
+    ]
+
+
+def test_only_regular_files_are_read(tmp_path):
+    """The others may block, or never end."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    for read in readers(tmp_path):
+        with pytest.raises(IsADirectoryError):
+            read(tmp_path)
+        for path in (pipe, "/dev/zero"):
+            with pytest.raises(OSError, match="not a regular file"):
+                read(path)
+    assert list(tmp_path.iterdir()) == [pipe]
+
+
+def test_huge_files(tmp_path):
+    """Sparse files, larger than any memory."""
+    itch, not_a_tape, tape = (tmp_path / name for name in ("itch", "not_a_tape", "tape"))
+    size = 2**43
+    not_a_tape.write_bytes(b"x" * 64)
+    count = (size - 64) // 48
+    size = 64 + 48 * count
+    tape.write_bytes(ref.HEADER.pack(b"LOBTAPE\0", 2, 0, 48, count, 0, bytes(8), 0))
+    for path in (itch, not_a_tape, tape):
+        try:
+            with open(path, "ab") as file:
+                file.truncate(size)
+        except OSError:
+            pytest.skip("the file system does not support files of this size")
+    with pytest.raises(lob_engine.TapeFormatError, match="magic"):
+        lob_engine.replay_tape(not_a_tape)
+    with open("/proc/sys/vm/overcommit_memory") as file:
+        if file.read().strip() == "1":
+            pytest.skip("the kernel hands out memory it does not have")
+    with pytest.raises(MemoryError):
+        lob_engine.replay_tape(tape)
+    with pytest.raises(MemoryError):
+        lob_engine.convert_itch_to_tape(itch, tmp_path / "out.lob")
 
 
 def test_simulation_errors(tmp_path):
@@ -236,14 +320,92 @@ def test_convert_and_backtest_itch(tmp_path):
     assert fills[0]["side"] == lob_engine.Side.BID
 
 
+def test_convert_without_a_symbol(tmp_path):
+    source, path = tmp_path / "day.itch", tmp_path / "day.lob"
+    expected = tmp_path / "expected.lob"
+    messages = session()
+    start = messages.index(b"OTHER") - 26  # Its length prefix.
+    source.write_bytes(messages[:start] + messages[start + 38 :])
+    lob_engine.convert_itch_to_tape(source, expected, symbol="ACME")
+    stats = lob_engine.convert_itch_to_tape(source, path)
+    assert (stats.messages, stats.filtered) == (12, 0)
+    assert path.read_bytes() == expected.read_bytes()
+
+    # With the order of the other security it is ambiguous.
+    source.write_bytes(messages)
+    path.unlink()
+    with pytest.raises(lob_engine.FeedParseError, match="ACME.* and OTHER.*symbol"):
+        lob_engine.convert_itch_to_tape(source, path)
+    assert sorted(tmp_path.iterdir()) == [source, expected]
+    with pytest.raises(lob_engine.FeedParseError, match="ACNE"):
+        lob_engine.convert_itch_to_tape(source, path, symbol="ACNE")
+    assert sorted(tmp_path.iterdir()) == [source, expected]
+
+
+def test_conflicting_tickers(tmp_path):
+    """Two tickers under one locate code must not end up in one book."""
+    source, path = tmp_path / "day.itch", tmp_path / "day.lob"
+
+    def listed(ticker):
+        return itch(1, b"R", "28s", ticker.ljust(28, b" "), locate=42)
+
+    def order(order_id, ticker):
+        fields = (order_id, b"B", 5, ticker.ljust(8, b" "), 100)
+        return itch(2, b"A", "QcI8sI", *fields, locate=42)
+
+    aapl, msft = b"AAPL", b"MSFT"
+    for messages in (
+        [listed(aapl), order(1, msft)],
+        [order(1, aapl), order(2, msft)],
+        [order(1, aapl), listed(msft)],
+    ):
+        source.write_bytes(b"".join(messages))
+        with pytest.raises(lob_engine.FeedParseError, match="AAPL.* and MSFT"):
+            lob_engine.convert_itch_to_tape(source, path)
+    for messages in (
+        [listed(aapl), order(1, msft)],
+        [listed(aapl), order(1, aapl), listed(msft)],
+    ):
+        source.write_bytes(b"".join(messages))
+        with pytest.raises(lob_engine.FeedParseError, match="code of AAPL .*MSFT"):
+            lob_engine.convert_itch_to_tape(source, path, symbol="AAPL")
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_crossed_session(tmp_path):
+    """A bid rests above an ask until the ask is deleted: nobody traded."""
+    source, path = tmp_path / "day.itch", tmp_path / "day.lob"
+    source.write_bytes(
+        b"".join(
+            [
+                itch(10, b"A", "QcI8sI", 1, b"S", 5, b"ACME    ", 100),
+                itch(20, b"A", "QcI8sI", 2, b"B", 8, b"ACME    ", 101),
+                itch(30, b"A", "QcI8sI", 3, b"S", 5, b"ACME    ", 105),
+                itch(40, b"D", "Q", 1),
+            ]
+        )
+    )
+    lob_engine.convert_itch_to_tape(source, path)
+    replay = lob_engine.replay_tape(path)
+    assert (replay.fill_count, replay.rejected_commands) == (0, 0)
+    assert (replay.best_bid, replay.best_ask, replay.resting_orders) == (101, 105, 2)
+    features = lob_engine.extract_features(path)
+    assert features.rejected_commands == 0
+    assert features.to_pyarrow()["spread_ticks"].to_pylist() == [None, -1, -1, 4]
+    for latency in (0, 5):
+        result = lob_engine.run_backtest(path, feed_latency_ns=latency)
+        assert (result.rejected_commands, result.fill_count) == (0, 0)
+
+
 def test_convert_errors(tmp_path):
     source, path = tmp_path / "day.itch", tmp_path / "day.lob"
     source.write_bytes(session()[:-3])
     path.write_bytes(b"precious")
-    with pytest.raises(lob_engine.FeedParseError, match="at byte"):
-        lob_engine.convert_itch_to_tape(source, path)
-    assert path.read_bytes() == b"precious"
-    assert sorted(tmp_path.iterdir()) == [source, path]
+    for symbol, message in ((None, "at byte"), ("ACME", "at byte .* ends inside a message")):
+        with pytest.raises(lob_engine.FeedParseError, match=message):
+            lob_engine.convert_itch_to_tape(source, path, symbol=symbol)
+        assert path.read_bytes() == b"precious"
+        assert sorted(tmp_path.iterdir()) == [source, path]
     for arguments in ({"tick_divisor": 0}, {"tick_divisor": 2**32}, {"symbol": "TOO LONG"}):
         with pytest.raises(ValueError):
             lob_engine.convert_itch_to_tape(source, path, **arguments)

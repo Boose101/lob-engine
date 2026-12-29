@@ -82,15 +82,26 @@ impl Model {
                     return Ok(());
                 }
                 let old = self.resting.remove(at);
+                // A venue may report resting orders of any time in force. Having
+                // rested, they rest again; only post-only still means something.
+                let tif = match old.tif {
+                    TimeInForce::PostOnly => TimeInForce::PostOnly,
+                    _ => TimeInForce::Gtc,
+                };
                 self.take(
                     NewOrder {
                         price,
                         qty,
                         timestamp,
+                        tif,
                         ..old
                     },
                     events,
-                )
+                )?;
+                if let Some(order) = self.resting.iter_mut().find(|o| o.order_id == id) {
+                    order.tif = old.tif;
+                }
+                Ok(())
             }
         }
     }
@@ -377,5 +388,279 @@ fn deep_better_guard_tracks_levels_not_orders() {
             .unwrap();
         assert_eq!(book.best_bid(), Some(Price(best)));
         book.check();
+    }
+}
+
+/// What a venue may report, valid or not.
+#[derive(Debug, Clone)]
+enum Delta {
+    Insert(NewOrder),
+    Reduce(OrderId, Qty),
+    Remove(OrderId),
+    Replace(OrderId, OrderId, Price, Qty, Timestamp),
+    Apply(Command),
+    /// Real matching on a book that may be crossed.
+    Process(Command),
+    Recenter(Price),
+}
+
+fn deltas() -> impl Strategy<Value = Vec<Delta>> {
+    let id = || (0u64..=30).prop_map(OrderId);
+    let as_insert = |command| match command {
+        Command::Add(order) => Delta::Insert(order),
+        other => Delta::Apply(other),
+    };
+    let delta = prop_oneof![
+        8 => command().prop_map(as_insert),
+        4 => command().prop_map(Delta::Apply),
+        4 => (id(), qty()).prop_map(|(id, by)| Delta::Reduce(id, by)),
+        1 => id().prop_map(Delta::Remove),
+        4 => (id(), id(), price(), qty(), any::<u64>())
+            .prop_map(|(old, new, price, qty, ts)| {
+                Delta::Replace(old, new, price, qty, Timestamp(ts))
+            }),
+        2 => command().prop_map(Delta::Process),
+        1 => base().prop_map(Delta::Recenter),
+    ];
+    prop::collection::vec(delta, 1..150)
+}
+
+impl Model {
+    fn position(&self, id: OrderId) -> Result<usize, RejectReason> {
+        if id.0 == 0 {
+            return Err(RejectReason::InvalidOrderId);
+        }
+        let mut ids = self.resting.iter().map(|o| o.order_id);
+        ids.position(|other| other == id)
+            .ok_or(RejectReason::OrderNotFound)
+    }
+
+    /// Rests `order` if the result is a legal state.
+    fn rest(&mut self, order: NewOrder) -> Result<(), RejectReason> {
+        validate(order.order_id, order.price, order.qty)?;
+        if self.position(order.order_id).is_ok() {
+            return Err(RejectReason::DuplicateOrderId);
+        }
+        let level = self.resting.iter();
+        let level = level.filter(|o| (o.side, o.price) == (order.side, order.price));
+        let total: u128 = level.map(|o| u128::from(o.qty.0)).sum();
+        if total + u128::from(order.qty.0) > u128::from(u64::MAX) {
+            return Err(RejectReason::InvalidQty);
+        }
+        if self.resting.len() == self.capacity {
+            return Err(RejectReason::BookFull);
+        }
+        self.resting.push(order);
+        Ok(())
+    }
+
+    fn reduce(&mut self, id: OrderId, by: Qty) -> Result<Qty, RejectReason> {
+        if id.0 != 0 && by.0 == 0 {
+            return Err(RejectReason::InvalidQty);
+        }
+        let at = self.position(id)?;
+        let open = &mut self.resting[at].qty;
+        let left = open.0.checked_sub(by.0).ok_or(RejectReason::InvalidQty)?;
+        *open = Qty(left);
+        self.resting.retain(|o| o.qty.0 > 0);
+        Ok(Qty(left))
+    }
+
+    fn replace(&mut self, id: OrderId, new: NewOrder) -> Result<NewOrder, RejectReason> {
+        if id.0 == 0 {
+            return Err(RejectReason::InvalidOrderId);
+        }
+        validate(new.order_id, new.price, new.qty)?;
+        let old = self.resting.remove(self.position(id)?);
+        self.rest(NewOrder {
+            order_id: new.order_id,
+            price: new.price,
+            qty: new.qty,
+            timestamp: new.timestamp,
+            ..old
+        })?;
+        Ok(old)
+    }
+
+    fn apply_delta(&mut self, delta: Command) -> Result<Event, RejectReason> {
+        match delta {
+            Command::Add(order) => {
+                self.rest(order)?;
+                Ok(Event::Accepted {
+                    order_id: order.order_id,
+                })
+            }
+            Command::Cancel { order_id } => {
+                let gone = self.resting.remove(self.position(order_id)?);
+                Ok(Event::Canceled {
+                    order_id,
+                    remaining_qty: gone.qty,
+                    reason: CancelReason::User,
+                })
+            }
+            Command::Modify {
+                order_id,
+                new_price,
+                new_qty,
+                timestamp,
+            } => {
+                validate(order_id, new_price, new_qty)?;
+                let at = self.position(order_id)?;
+                let old = self.resting[at];
+                let lost_priority = new_price != old.price || new_qty > old.qty;
+                if lost_priority {
+                    let new = NewOrder {
+                        price: new_price,
+                        qty: new_qty,
+                        timestamp,
+                        ..old
+                    };
+                    self.replace(order_id, new)?;
+                } else {
+                    self.resting[at].qty = new_qty;
+                }
+                Ok(Event::Modified {
+                    order_id,
+                    new_price,
+                    new_qty,
+                    lost_priority,
+                })
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1500))]
+
+    /// Venue deltas do to the book exactly what they say, crossed or not, and
+    /// fail without any effect. Matching on the resulting books never panics
+    /// and keeps the same guarantee.
+    #[test]
+    fn deltas_match_reference_model(policy in policy(), base in base(), deltas in deltas()) {
+        let mut book = OrderBook::with_base_price(policy, base).unwrap();
+        let capacity = match policy {
+            CapacityPolicy::Fixed(max) => max,
+            CapacityPolicy::Growable { .. } => usize::MAX,
+        };
+        let mut model = Model { resting: Vec::new(), capacity };
+        for delta in deltas {
+            // Failures may leave the naive model half changed.
+            let mut next = model.clone();
+            let mut events = Vec::new();
+            let ok = match delta {
+                Delta::Insert(order) => {
+                    let result = book.insert(&order);
+                    prop_assert_eq!(result, next.rest(order));
+                    result.is_ok()
+                }
+                Delta::Reduce(id, by) => {
+                    let result = book.reduce(id, by);
+                    prop_assert_eq!(result, next.reduce(id, by));
+                    result.is_ok()
+                }
+                Delta::Remove(id) => {
+                    let result = book.remove(id);
+                    prop_assert_eq!(result, next.position(id).map(|at| next.resting.remove(at)));
+                    result.is_ok()
+                }
+                Delta::Replace(old, new_id, price, qty, timestamp) => {
+                    let result = book.replace(old, new_id, price, qty, timestamp);
+                    let new = NewOrder {
+                        order_id: new_id,
+                        trader_id: TraderId(0),
+                        side: Side::Bid,
+                        price,
+                        qty,
+                        tif: TimeInForce::Gtc,
+                        stp: StpMode::None,
+                        timestamp,
+                    };
+                    prop_assert_eq!(result, next.replace(old, new));
+                    result.is_ok()
+                }
+                Delta::Apply(command) => {
+                    let result = book.apply_delta(command, &mut events);
+                    let expected = next.apply_delta(command);
+                    prop_assert_eq!(result, expected.map(|_| ()));
+                    prop_assert_eq!(&events, &expected.into_iter().collect::<Vec<_>>());
+                    result.is_ok()
+                }
+                Delta::Process(command) => {
+                    let result = book.process(command, &mut events);
+                    if result.is_ok() {
+                        let expected = next.process(command);
+                        prop_assert_eq!(&events, &expected.unwrap());
+                    } else {
+                        prop_assert_eq!(&events, &[]);
+                    }
+                    result.is_ok()
+                }
+                Delta::Recenter(base) => {
+                    book.recenter(base);
+                    false
+                }
+            };
+            if ok {
+                model = next;
+            }
+            let queues = [Side::Bid, Side::Ask].map(|side| model.queue(side));
+            for (side, queue) in [Side::Bid, Side::Ask].into_iter().zip(&queues) {
+                prop_assert_eq!(&book_queue(&book, side), queue);
+            }
+            let best = queues.each_ref().map(|queue| queue.first().map(|o| o.price));
+            let [Some(bid), Some(ask)] = best else {
+                prop_assert!(!book.is_locked() && !book.is_crossed());
+                continue;
+            };
+            prop_assert_eq!(book.is_locked(), bid == ask);
+            prop_assert_eq!(book.is_crossed(), bid > ask);
+        }
+        book.check_structure();
+    }
+
+    /// Reporting the outcome of matching to a second book gives the same book.
+    #[test]
+    fn deltas_reproduce_a_matching_engine(ops in ops()) {
+        let mut engine = OrderBook::new();
+        let mut mirror = OrderBook::new();
+        let mut events = Vec::new();
+        for op in ops {
+            let Op::Process(cmd) = op else { continue };
+            events.clear();
+            if engine.process(cmd, &mut events).is_err() {
+                continue;
+            }
+            // The incoming order rests, if at all, after its trades.
+            let mut incoming = None;
+            for event in &events {
+                match *event {
+                    Event::Accepted { order_id } => incoming = Some(order_id),
+                    Event::Trade { maker_id, qty, .. } => {
+                        mirror.reduce(maker_id, qty).unwrap();
+                    }
+                    Event::Canceled { order_id, .. } if incoming == Some(order_id) => {
+                        incoming = None;
+                    }
+                    Event::Canceled { order_id, .. } => {
+                        mirror.remove(order_id).unwrap();
+                    }
+                    Event::Modified { order_id, lost_priority: true, .. } => {
+                        mirror.remove(order_id).unwrap();
+                        incoming = Some(order_id);
+                    }
+                    Event::Modified { .. } => {
+                        mirror.apply_delta(cmd, &mut Vec::new()).unwrap();
+                    }
+                }
+            }
+            if let Some(order) = incoming.and_then(|id| engine.order(id)) {
+                mirror.insert(&order).unwrap();
+            }
+            for side in [Side::Bid, Side::Ask] {
+                prop_assert_eq!(book_queue(&mirror, side), book_queue(&engine, side));
+            }
+        }
+        mirror.check();
     }
 }

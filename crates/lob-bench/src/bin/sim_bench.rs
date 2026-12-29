@@ -11,7 +11,8 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use lob_feed::{MmapTapeReader, SyntheticConfig, SyntheticFeed, TapeMeta, TapeWriter};
+use lob_bench::temp_tape::map_new_tape;
+use lob_feed::{SyntheticConfig, SyntheticFeed, TapeMeta};
 use lob_sim::{
     extract_features, replay_tape, run_backtest, BacktestConfig, FeatureConfig, FixedLatency,
     FixedSpreadMarketMaker, MarketMakerParams, NoOpStrategy, ReplayConfig,
@@ -48,15 +49,13 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         count: EVENTS,
         ..SyntheticConfig::default()
     };
-    let path = std::env::temp_dir().join(format!("lob-sim-bench-{}.lob", std::process::id()));
-    let mut writer = TapeWriter::create(&path, TapeMeta::default())?;
-    for record in SyntheticFeed::new(config)? {
-        writer.write_record(&record)?;
-    }
-    drop(writer.finish()?);
-    let reader = MmapTapeReader::open(&path)?;
-    // The mapping outlives the directory entry.
-    std::fs::remove_file(&path)?;
+    let feed = SyntheticFeed::new(config)?;
+    let reader = map_new_tape(TapeMeta::default(), |writer| {
+        for record in feed {
+            writer.write_record(&record)?;
+        }
+        Ok(())
+    })?;
     let tape = reader.view();
 
     println!("{EVENTS} events, median of {RUNS} runs (lowest to highest)");

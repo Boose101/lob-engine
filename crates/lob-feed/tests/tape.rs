@@ -1,23 +1,31 @@
-//! `.lob` tapes, the memory-mapped reader and the ring feeder.
+//! `.lob` tapes, the readers of tape files and the ring feeder.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use lob_core::*;
-use lob_feed::tape::{AUX_PRINTABLE, HEADER_SIZE, KIND_ADD, RECORD_SIZE};
+use lob_feed::tape::{
+    AUX_PRINTABLE, AUX_REPLACED, FLAG_VENUE_DELTAS, HEADER_SIZE, KIND_ADD, KIND_CANCEL, RECORD_SIZE,
+};
 use lob_feed::*;
 use proptest::prelude::*;
 
-/// A path in the temporary directory; the file is deleted on drop.
+/// A path in a private temporary directory of its own, which is deleted on drop.
 struct TempPath(PathBuf);
 
 impl TempPath {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("lob-feed-test-{}-{unique}.lob", std::process::id());
-        Self(std::env::temp_dir().join(name))
+        let name = format!("lob-feed-test-{}-{unique}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // Fails if it exists, so whatever is inside was put there by this test.
+        builder.create(&dir).unwrap();
+        Self(dir.join("tape.lob"))
     }
 
     fn with(bytes: &[u8]) -> Self {
@@ -36,6 +44,7 @@ impl AsRef<Path> for TempPath {
 impl Drop for TempPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir(self.0.parent().unwrap());
     }
 }
 
@@ -108,11 +117,21 @@ fn write(events: &[TapeEvent]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// Maps a file of this test.
+fn map(path: impl AsRef<Path>) -> Result<MmapTapeReader, TapeError> {
+    // SAFETY: only paths of a `TempPath` are passed in. Those files are in a
+    // directory that a single test has created and only its user can enter, and
+    // the test is done writing by now and at most unlinks them.
+    unsafe { MmapTapeReader::open(path) }
+}
+
 /// The error for opening `bytes`, checked to be the same from memory and disk.
 fn open_error(bytes: &[u8]) -> TapeError {
     let error = TapeView::from_bytes(bytes).unwrap_err();
-    let mapped = MmapTapeReader::open(TempPath::with(bytes)).unwrap_err();
+    let mapped = map(TempPath::with(bytes)).unwrap_err();
     assert_eq!(format!("{error:?}"), format!("{mapped:?}"));
+    let owned = OwnedTapeReader::open(TempPath::with(bytes)).unwrap_err();
+    assert_eq!(format!("{error:?}"), format!("{owned:?}"));
     error
 }
 
@@ -123,7 +142,7 @@ fn golden_bytes() {
     let expected = [
         // Header
         b'L', b'O', b'B', b'T', b'A', b'P', b'E', 0,
-        1, 0, 2, 1, 48, 0, 0, 0,
+        2, 0, 2, 1, 48, 0, 0, 0,
         1, 0, 0, 0, 0, 0, 0, 0,
         0x80, 0x96, 0x98, 0, 0, 0, 0, 0,
         b'A', b'A', b'P', b'L', b' ', b' ', b' ', b' ',
@@ -151,7 +170,7 @@ fn round_trip_through_a_mapped_file() {
     writer.finish().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), write(&sample()));
 
-    let reader = MmapTapeReader::open(&path).unwrap();
+    let reader = map(&path).unwrap();
     assert_eq!((reader.len(), reader.is_empty()), (5, false));
     assert_eq!(reader.header().meta(), META);
     assert_eq!(reader.header().record_count(), 5);
@@ -171,7 +190,7 @@ fn round_trip_through_a_mapped_file() {
 
 #[test]
 fn empty_tape_is_valid() {
-    let reader = MmapTapeReader::open(TempPath::with(&write(&[]))).unwrap();
+    let reader = map(TempPath::with(&write(&[]))).unwrap();
     assert!(reader.is_empty());
     assert!(reader.iter().next().is_none());
     assert!(reader.get(0).is_none());
@@ -179,8 +198,230 @@ fn empty_tape_is_valid() {
 
 #[test]
 fn missing_file_is_an_io_error() {
-    let result = MmapTapeReader::open(TempPath::new());
+    let result = map(TempPath::new());
     assert!(matches!(result, Err(TapeError::Io(_))));
+    let result = OwnedTapeReader::open(TempPath::new());
+    assert!(matches!(result, Err(TapeError::Io(_))));
+}
+
+#[test]
+fn owned_reader_has_the_interface_of_the_mapped_one() {
+    let path = TempPath::with(&write(&sample()));
+    let (owned, mapped) = (OwnedTapeReader::open(&path).unwrap(), map(&path).unwrap());
+    assert_eq!(owned.header(), mapped.header());
+    assert_eq!((owned.len(), owned.is_empty()), (5, false));
+    assert_eq!(owned.view().len(), 5);
+    let events: Vec<_> = owned.iter().map(Result::unwrap).collect();
+    assert_eq!(events, sample());
+    assert_eq!((&owned).into_iter().count(), 5);
+    for (i, event) in sample().into_iter().enumerate() {
+        assert_eq!(owned.get(i).unwrap().unwrap(), event);
+    }
+    assert!(owned.get(5).is_none() && owned.get(usize::MAX).is_none());
+    let empty = OwnedTapeReader::from_bytes(write(&[])).unwrap();
+    assert!(empty.is_empty() && empty.iter().next().is_none());
+}
+
+#[test]
+fn owned_reader_survives_changes_to_the_file() {
+    let path = TempPath::with(&write(&sample()));
+    let reader = OwnedTapeReader::open(&path).unwrap();
+    // In place, so that a mapping would see it.
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(0).unwrap();
+    let events: Vec<_> = reader.iter().map(Result::unwrap).collect();
+    assert_eq!(events, sample());
+    file.set_len(4096).unwrap();
+    assert_eq!(reader.len(), 5);
+    assert_eq!(reader.get(4).unwrap().unwrap(), sample()[4]);
+}
+
+#[test]
+fn owned_reader_checks_the_header_before_it_allocates() {
+    let sparse = |head: &[u8]| {
+        let path = TempPath::with(head);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        // More than can be allocated. Not all file systems have such files.
+        file.set_len(1 << 43).ok().map(|()| path)
+    };
+    if let Some(path) = sparse(b"not a tape") {
+        let error = OwnedTapeReader::open(&path).unwrap_err();
+        assert!(matches!(error, TapeError::BadMagic(_)));
+    }
+    if let Some(path) = sparse(&write(&sample())) {
+        let error = OwnedTapeReader::open(&path).unwrap_err();
+        assert!(matches!(
+            error,
+            TapeError::LengthMismatch { expected: 304, .. }
+        ));
+    }
+}
+
+#[test]
+fn only_regular_files_are_read() {
+    use std::io::ErrorKind;
+    let path = TempPath::with(b"content");
+    assert_eq!(read_regular_file(&path).unwrap(), b"content");
+    let mut others = vec![(path.0.parent().unwrap(), ErrorKind::IsADirectory)];
+    let endless = Path::new("/dev/zero");
+    if endless.exists() {
+        others.push((endless, ErrorKind::InvalidInput));
+    }
+    for (path, kind) in others {
+        assert_eq!(read_regular_file(path).unwrap_err().kind(), kind);
+        let error = OwnedTapeReader::open(path).unwrap_err();
+        assert!(matches!(error, TapeError::Io(e) if e.kind() == kind));
+    }
+}
+
+#[test]
+fn owned_reader_takes_over_a_vector_without_copying() {
+    let mut bytes = write(&sample());
+    bytes.reserve(4096);
+    let start = bytes.as_ptr();
+    let reader = OwnedTapeReader::from_bytes(bytes).unwrap();
+    // `TapeView` borrows the same bytes; the header comes first.
+    let first = reader.view();
+    assert_eq!(first.as_bytes().as_ptr(), start.wrapping_add(HEADER_SIZE));
+}
+
+#[test]
+fn flow_is_recorded_in_the_header() {
+    for (flags, flow) in [
+        (0, TapeFlow::Orders),
+        (0x0102, TapeFlow::Orders), // Reserved bits do not matter.
+        (FLAG_VENUE_DELTAS, TapeFlow::VenueDeltas),
+        (0x0103, TapeFlow::VenueDeltas),
+    ] {
+        let meta = TapeMeta { flags, ..META };
+        let writer = TapeWriter::new(Cursor::new(Vec::new()), meta).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let view = TapeView::from_bytes(&bytes).unwrap();
+        assert_eq!((meta.flow(), view.flow()), (flow, flow));
+        assert_eq!(view.iter().flow(), flow);
+        assert_eq!(TapeFeeder::new(view).flow(), flow);
+        assert_eq!(view.header().meta(), meta);
+    }
+}
+
+#[test]
+fn version_1_is_refused_with_advice() {
+    // Neither value of the flag makes the version acceptable.
+    for flags in [0, FLAG_VENUE_DELTAS] {
+        let meta = TapeMeta { flags, ..META };
+        let mut bytes = TapeHeader::new(meta, 0).to_bytes();
+        assert_eq!(bytes[8..10], [2, 0]);
+        bytes[8] = 1;
+        let error = open_error(&bytes);
+        assert!(matches!(error, TapeError::UnsupportedVersion(1)));
+        let text = error.to_string();
+        assert!(text.contains("predates the flow flag"), "{text}");
+        assert!(text.contains("convert it again from ITCH"), "{text}");
+    }
+}
+
+#[test]
+fn replacements_are_marked_cancels() {
+    let replaced = TapeEvent::Replaced {
+        timestamp: Timestamp(5),
+        order_id: OrderId(7),
+    };
+    let record = LobRecord::from(replaced);
+    assert_eq!((record.kind, record.aux_flags), (KIND_CANCEL, AUX_REPLACED));
+    assert_eq!(record.event().unwrap(), replaced);
+    assert_eq!(replaced.timestamp(), Timestamp(5));
+    let order_id = OrderId(7);
+    assert_eq!(replaced.command(), Some(Command::Cancel { order_id }));
+    // Reserved bits do not make a replacement.
+    let mut plain = record;
+    plain.aux_flags = !AUX_REPLACED;
+    assert_eq!(
+        plain.event().unwrap(),
+        command(5, Command::Cancel { order_id })
+    );
+}
+
+/// Passes on one byte per write, and fails for good after `left` operations.
+struct Failing {
+    out: Cursor<Vec<u8>>,
+    left: usize,
+}
+
+impl Failing {
+    fn operate(&mut self) -> io::Result<()> {
+        self.left = self
+            .left
+            .checked_sub(1)
+            .ok_or(io::Error::other("injected"))?;
+        Ok(())
+    }
+}
+
+impl Write for Failing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.operate()?;
+        self.out.write(&buf[..buf.len().min(1)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.operate()
+    }
+}
+
+impl Seek for Failing {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.operate()?;
+        self.out.seek(to)
+    }
+}
+
+/// Wherever writing fails, the output is not a tape until the count is complete.
+#[test]
+fn a_failed_finish_leaves_no_valid_tape() {
+    let run = |left| {
+        let mut bytes = Vec::new();
+        let mut out = Failing {
+            out: Cursor::new(Vec::new()),
+            left,
+        };
+        let result = (|| {
+            let mut writer = TapeWriter::new(&mut out, TapeMeta::default())?;
+            for event in sample() {
+                writer.write_event(event)?;
+            }
+            writer.set_symbol(META.symbol);
+            writer.finish().map(|_| ())
+        })();
+        bytes.append(out.out.get_mut());
+        (result.is_ok(), out.left, bytes)
+    };
+    let (finished, left, _) = run(10_000);
+    assert!(finished);
+    let operations = 10_000 - left;
+    // What comes after the last byte of the count: a flush and a seek.
+    let committed = operations - 2;
+    for limit in 0..=operations {
+        let (finished, _, bytes) = run(limit);
+        assert_eq!(finished, limit == operations);
+        let view = TapeView::from_bytes(&bytes);
+        assert_eq!(view.is_ok(), limit >= committed, "{limit} of {operations}");
+        if let Ok(view) = view {
+            // If it can be read, it is complete.
+            assert_eq!(view.header().meta().symbol, META.symbol);
+            assert_eq!(view.len(), sample().len());
+        }
+    }
+}
+
+#[test]
+fn symbol_can_be_set_late() {
+    let mut writer = TapeWriter::new(Cursor::new(Vec::new()), TapeMeta::default()).unwrap();
+    writer.write_event(sample()[1]).unwrap();
+    writer.set_symbol(META.symbol);
+    let bytes = writer.finish().unwrap().into_inner();
+    let view = TapeView::from_bytes(&bytes).unwrap();
+    assert_eq!(view.header().meta().symbol, META.symbol);
+    assert_eq!(view.get(0).unwrap().unwrap(), sample()[1]);
 }
 
 #[test]
@@ -192,7 +433,7 @@ fn corrupted_headers_are_refused() {
         open_error(&bytes)
     };
     assert!(matches!(with(7, b"!"), TapeError::BadMagic(m) if &m == b"LOBTAPE!"));
-    for version in [0u16, 2] {
+    for version in [0u16, 1, 3] {
         let error = with(8, &version.to_le_bytes());
         assert!(matches!(error, TapeError::UnsupportedVersion(v) if v == version));
     }
@@ -258,7 +499,7 @@ fn unfinished_tapes_are_refused() {
     let mut writer = TapeWriter::create(&path, META).unwrap();
     writer.write_event(sample()[0]).unwrap();
     drop(writer);
-    let result = MmapTapeReader::open(&path);
+    let result = map(&path);
     assert!(matches!(result, Err(TapeError::RecordCountOverflow(_))));
 }
 
@@ -268,7 +509,7 @@ fn invalid_discriminants_are_refused_individually() {
     let check = |record: usize, field: usize, value: u8| {
         let mut bytes = good.clone();
         bytes[HEADER_SIZE + record * RECORD_SIZE + field] = value;
-        let reader = MmapTapeReader::open(TempPath::with(&bytes)).unwrap();
+        let reader = map(TempPath::with(&bytes)).unwrap();
         let mut results: Vec<_> = reader.iter().collect();
         assert_eq!(results.len(), 5);
         let error = results.remove(record).unwrap_err();
@@ -356,7 +597,7 @@ fn feeder_delivers_across_threads() {
         writer.write_record(&record).unwrap();
     }
     writer.finish().unwrap();
-    let reader = MmapTapeReader::open(&path).unwrap();
+    let reader = map(&path).unwrap();
     let (mut tx, mut rx) = lob_ring::channel(64);
     std::thread::scope(|scope| {
         scope.spawn(|| {

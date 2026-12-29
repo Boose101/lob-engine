@@ -34,6 +34,7 @@ PRICE_INVALID: Final[int]
 
 _Path: TypeAlias = str | os.PathLike[str]
 _Strategy: TypeAlias = Literal["noop", "fixed_spread_mm"]
+_Flow: TypeAlias = Literal["orders", "venue_deltas"]
 _FillModel: TypeAlias = Literal["exact_l3_fifo", "conservative", "pro_rata"]
 
 @type_check_only
@@ -51,6 +52,8 @@ class SimulationError(LobEngineError): ...
 # What the result classes have in common; they do not really have a base class.
 @type_check_only
 class _Result:
+    @property
+    def flow(self) -> _Flow: ...
     @property
     def event_count(self) -> int: ...
     @property

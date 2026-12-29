@@ -12,13 +12,10 @@ use crate::tape::{TapeError, TapeEvent, TapeHeader, TapeIter, TapeView, HEADER_S
 
 /// A tape file mapped into memory.
 ///
-/// # The file must not change
-///
-/// While a reader exists, nothing may truncate or modify the file, in this or
-/// any other process. The operating system does not prevent it, and it is
-/// undefined behaviour: reads can see changing data, or the process can be
-/// killed by `SIGBUS`. To update a tape that may be in use, write a new file
-/// and rename it over the old one.
+/// Nothing is copied, and pages are loaded as they are read. In exchange, the
+/// file must not change while a reader exists, which only the caller can know;
+/// see [`open`](Self::open). For files that others may touch, use
+/// [`OwnedTapeReader`](crate::OwnedTapeReader).
 pub struct MmapTapeReader {
     map: Mmap,
     header: TapeHeader,
@@ -27,20 +24,33 @@ pub struct MmapTapeReader {
 impl MmapTapeReader {
     /// Maps the file at `path` and validates its header and length.
     ///
+    /// # Safety
+    /// From this call until the reader is dropped, the contents and the length
+    /// of the file at `path` must not change. Nothing may write to, truncate or
+    /// extend it: not this process, no other process, and through no other path
+    /// or link to the same file. Neither the reader nor the operating system
+    /// enforces that, and validating the header does not help.
+    ///
+    /// Breaking this is undefined behaviour, since safe code holds `&[u8]` into
+    /// the mapping: the data can change while it is being read, and access to
+    /// pages beyond a new end of the file kills the process with `SIGBUS`.
+    ///
+    /// Unlinking the file, or renaming another file over it, is fine: the
+    /// mapping keeps the old contents. That is how to update a tape that may be
+    /// in use.
+    ///
     /// # Errors
     /// [`TapeError::Io`], or as for [`TapeView::from_bytes`].
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, TapeError> {
+    pub unsafe fn open(path: impl AsRef<Path>) -> Result<Self, TapeError> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         if len < HEADER_SIZE as u64 {
             return Err(TapeError::TruncatedHeader { len: len as usize });
         }
-        // SAFETY: the mapping is read-only and made from a read-only handle, so
-        // nothing in this crate can write through it, and `Mmap` keeps it alive
-        // for as long as slices borrow from it. What cannot be enforced is that
-        // the file stays immutable: concurrent modification or truncation would
-        // be undefined behaviour (or SIGBUS) for the `&[u8]` handed out. Callers
-        // must rule that out, as the type's documentation demands.
+        // SAFETY: the caller guarantees that the file does not change for as
+        // long as the reader exists, which owns the mapping and lends it out
+        // only for as long as it is borrowed itself. The mapping is read-only,
+        // so nothing can write to the file through it either.
         let map = unsafe { Mmap::map(&file)? };
         // Uses the length of the mapping itself, not the earlier `len`.
         let header = TapeHeader::of_tape(&map)?;

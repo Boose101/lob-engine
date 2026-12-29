@@ -16,12 +16,13 @@ def tape(tmp_path_factory):
     return path
 
 
-def random_records(seed, count, traded_apart=False):
+def random_records(seed, count, traded_apart=False, replacements=False):
     """Order flow in a narrow price range: books that cross, lock and run empty.
 
     Includes refused commands and events without effect. With `traded_apart`,
     nothing crosses, and executions come as a trade mark followed by the change
-    of the resting order, as in converted exchange data.
+    of the resting order, as in converted exchange data. `replacements` adds orders
+    that are replaced by others on the same side.
     """
     rng = random.Random(seed)
     book, records, ts = ref.Book(), [], 0
@@ -53,12 +54,19 @@ def random_records(seed, count, traded_apart=False):
             new.append(ref.add(ts, order_id, side, price, rng.randint(1, 30), tif))
         elif roll < 0.8:
             new.append(ref.cancel(ts, rng.choice([live] * 9 + [999_999])))
+        elif replacements and order and roll < 0.95:
+            price = rng.randint(995, 999) + 6 * order.side
+            qty = rng.randint(1, 30)
+            new += ref.replace(ts, live, order_id, order.side, price, qty)
         elif roll < 0.9 or traded_apart:
             new.append(ref.modify(ts, live, order.price, rng.randint(1, order.qty)))
         else:
             price = order.price + rng.choice([-2, -1, 0, 1, 2])
             new.append(ref.modify(ts, live, price, rng.randint(1, 30)))
         for record in new:
+            if record.aux == ref.REPLACED and record.kind == ref.CANCEL:
+                book.apply(new[-1]._replace(kind=ref.REPLACE, old=record.order_id))
+                break
             if record.kind != ref.TRADE_MARK:
                 book.apply(record)
         records += new

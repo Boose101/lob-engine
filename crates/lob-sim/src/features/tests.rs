@@ -2,8 +2,8 @@ use super::*;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
 use arrow_array::Array;
-use lob_core::{NewOrder, OrderId, StpMode, TimeInForce, Timestamp, TraderId};
-use lob_feed::{TapeMeta, TapeWriter};
+use lob_core::{Command, NewOrder, OrderId, StpMode, TimeInForce, Timestamp, TraderId};
+use lob_feed::{TapeEvent, TapeMeta, TapeWriter};
 use std::io::Cursor;
 
 const BID: Side = Side::Bid;

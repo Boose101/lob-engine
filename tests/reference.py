@@ -15,6 +15,10 @@ from typing import NamedTuple
 BID, ASK = 0, 1
 GTC, IOC, FOK, POST_ONLY = 0, 1, 2, 3
 ADD, CANCEL, MODIFY, TRADE_MARK, SYSTEM_EVENT = 0, 1, 2, 3, 4
+REPLACE = 100  # Not a kind on tape: a marked cancel and the add after it, as one.
+REPLACED = 1  # The mark, in `aux` of a cancel.
+VERSION = 2
+VENUE_DELTAS = 1
 PRICE_INVALID = -(2**63)
 STRATEGY_ID_BASE = 2**63
 
@@ -33,6 +37,7 @@ class Record(NamedTuple):
     tif: int = GTC
     stp: int = 0
     aux: int = 0
+    old: int = 0  # Not on tape: the order that a REPLACE removes.
 
 
 def add(ts, order_id, side, price, qty, tif=GTC):
@@ -43,6 +48,14 @@ def cancel(ts, order_id):
     return Record(ts, order_id, kind=CANCEL)
 
 
+def replace(ts, old, order_id, side, price, qty):
+    """The two records of a replacement."""
+    return [
+        Record(ts, old, kind=CANCEL, aux=REPLACED),
+        add(ts, order_id, side, price, qty),
+    ]
+
+
 def modify(ts, order_id, price, qty):
     return Record(ts, order_id, price, qty, kind=MODIFY)
 
@@ -51,15 +64,29 @@ def trade_mark(ts, order_id, side, price, qty):
     return Record(ts, order_id, price, qty, kind=TRADE_MARK, side=side, aux=1)
 
 
-def write_tape(path: Path, records) -> Path:
-    header = HEADER.pack(b"LOBTAPE\0", 1, 0, 48, len(records), 10**7, bytes(8), 0)
-    path.write_bytes(header + b"".join(RECORD.pack(*r) for r in records))
+def pack(record: Record) -> bytes:
+    return RECORD.pack(*record[:10])  # Without `old`.
+
+
+def write_tape(path: Path, records, flags=0, version=VERSION) -> Path:
+    fields = (48, len(records), 10**7, bytes(8), 0)
+    header = HEADER.pack(b"LOBTAPE\0", version, flags, *fields)
+    path.write_bytes(header + b"".join(map(pack, records)))
     return path
 
 
 def read_tape(path: Path) -> list[Record]:
+    """The records, with the two halves of every replacement put together."""
     data = path.read_bytes()
-    return [Record(*fields) for fields in RECORD.iter_unpack(data[HEADER.size :])]
+    records: list[Record] = []
+    for r in (Record(*fields) for fields in RECORD.iter_unpack(data[HEADER.size :])):
+        last = records[-1] if records else None
+        if last and last.kind == CANCEL and last.aux & REPLACED:
+            assert (r.kind, r.ts) == (ADD, last.ts)
+            records[-1] = r._replace(kind=REPLACE, old=last.order_id)
+        else:
+            records.append(r)
+    return records
 
 
 @dataclass
@@ -131,6 +158,10 @@ class Book:
                 return refused
             self._leave(r.order_id)
             return True, True, r.order_id, []
+        if r.kind == REPLACE:
+            self._leave(r.old)
+            self._join(r.order_id, Order(r.side, r.price, r.qty, r.tif))
+            return True, True, r.old, []
         if r.price == PRICE_INVALID or r.qty == 0:
             return refused
         if r.kind == ADD:
@@ -237,7 +268,7 @@ def features(records, depth, interval=0):
     for r in records:
         while grid and grid[0] < r.ts:
             sample(grid.pop(0))
-        if r.kind > MODIFY:
+        if r.kind in (TRADE_MARK, SYSTEM_EVENT):
             continue
         _, changed, _, _ = book.apply(r)
         if not changed:
@@ -402,10 +433,14 @@ class Backtest:
     def left(self, order_id):
         """What a historical order still offers us."""
         order = self.book.orders[order_id]
-        return max(0, order.qty - self.taken.get(order_id, 0))
+        gone = self.taken.get(order_id, 0) + self.marked.get(order_id, 0)
+        return max(0, order.qty - gone)
 
     def offers(self, taker_side, limit):
         """Historical orders we could take, in price-time order."""
+        bid, ask = self.book.best(BID), self.book.best(ASK)
+        if bid is not None and ask is not None and bid >= ask:
+            return []  # Locked or crossed: nothing trades.
         maker_side = 1 - taker_side
         return [
             (price, order_id)
@@ -477,7 +512,7 @@ class Backtest:
         accepted, changed, moved, trades = self.book.apply(r)
         if not accepted:
             return
-        self.marked.pop(r.order_id, None)
+        self.marked.pop(moved if r.kind == REPLACE else r.order_id, None)
         if moved:
             self.taken.pop(moved, None)
             for order in self.resting:

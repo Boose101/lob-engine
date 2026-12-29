@@ -5,11 +5,15 @@
 use lob_core::Command;
 use lob_ring::Producer;
 
-use crate::tape::{TapeError, TapeView};
+use crate::tape::{TapeError, TapeFlow, TapeView};
 
 /// Pushes the commands of a tape into a ring, remembering how far it got.
 ///
-/// Trade marks and system events are passed over.
+/// Trade marks and system events are passed over. The ring carries bare commands,
+/// so the consumer must be told by other means what they stand for: check
+/// [`flow`](Self::flow) to see whether it has to match them or to record them. A
+/// replacement ([`TapeEvent::Replaced`](crate::TapeEvent::Replaced)) arrives as a
+/// plain cancel and an add, so the consumer passes through the state in between.
 ///
 /// ```
 /// # use lob_feed::{tape::TapeHeader, TapeFeeder, TapeMeta, TapeView};
@@ -31,7 +35,8 @@ pub struct TapeFeeder<'a> {
 }
 
 impl<'a> TapeFeeder<'a> {
-    /// Starts at the first record. For a mapped tape, pass
+    /// Starts at the first record. For a tape in a file, pass
+    /// [`OwnedTapeReader::view`](crate::OwnedTapeReader::view) or
     /// [`MmapTapeReader::view`](crate::MmapTapeReader::view).
     #[must_use]
     pub fn new(tape: TapeView<'a>) -> Self {
@@ -62,6 +67,12 @@ impl<'a> TapeFeeder<'a> {
             self.position += 1;
         }
         Ok(pushed)
+    }
+
+    /// What the commands mean.
+    #[must_use]
+    pub fn flow(&self) -> TapeFlow {
+        self.tape.flow()
     }
 
     /// Index of the next record to look at.

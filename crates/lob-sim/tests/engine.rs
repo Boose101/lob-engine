@@ -87,7 +87,7 @@ fn probe(
         tie_break,
         ..SimConfig::default()
     };
-    let source = Events(events.iter().copied());
+    let source = Events::venue_deltas(events.iter().copied());
     let (feed, orders) = (FixedLatency(latency.0), FixedLatency(latency.1));
     let mut engine = SimEngine::new(source, strategy, feed, orders, &config).unwrap();
     engine.run().unwrap();
@@ -272,6 +272,45 @@ fn zero_latency_shortcut_changes_nothing() {
     assert_eq!(direct, make_market(zeros.clone(), FixedLatency(500), 0));
     let direct = make_market(FixedLatency(0), FixedLatency(0), 0);
     assert_eq!(direct, make_market(zeros.clone(), zeros, 0));
+}
+
+/// The same orders come to the same, whichever way they reach the engine.
+#[test]
+fn synthetic_orders_behave_the_same_from_every_source() {
+    fn run(source: impl MarketSource) -> (BacktestSummary, RecordBatch, [Option<Price>; 2], usize) {
+        assert_eq!(source.flow(), TapeFlow::Orders);
+        let params = MarketMakerParams {
+            post_only: false,
+            ..MarketMakerParams::default()
+        };
+        let maker = FixedSpreadMarketMaker::new(params).unwrap();
+        let latency = FixedLatency(300);
+        let mut engine =
+            SimEngine::new(source, maker, latency, latency, &SimConfig::default()).unwrap();
+        engine.run().unwrap();
+        let (summary, book) = (engine.summary(), engine.book());
+        let (best, resting) = ([book.best_bid(), book.best_ask()], book.order_count());
+        let batch = engine.into_batch(&TapeMeta::default()).unwrap();
+        (summary, batch.as_ref().clone(), best, resting)
+    }
+    let feed = || SyntheticFeed::new(config(3)).unwrap();
+    let mut writer =
+        TapeWriter::new(std::io::Cursor::new(Vec::new()), TapeMeta::default()).unwrap();
+    for record in feed() {
+        writer.write_record(&record).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+
+    let direct = run(feed());
+    assert!(direct.0.fill_count > 100 && direct.0.rejected_commands == 0);
+    assert!(direct.2[0] < direct.2[1], "matching leaves no crossed book");
+    assert_eq!(run(TapeView::from_bytes(&bytes).unwrap().iter()), direct);
+    let events = feed().map(|record| record.event().unwrap());
+    assert_eq!(run(Events::orders(events)), direct);
+
+    // Declaring them to be reports is a different matter.
+    let events = feed().map(|record| record.event().unwrap());
+    assert_eq!(Events::venue_deltas(events).flow(), TapeFlow::VenueDeltas);
 }
 
 /// The log alone must reproduce position and cash, and time never runs back.

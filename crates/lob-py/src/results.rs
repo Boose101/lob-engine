@@ -13,6 +13,7 @@ use arrow_array::{
     UInt64Array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema};
+use lob_feed::TapeFlow;
 use lob_sim::{BacktestReport, BacktestSummary, FeatureReport, ReplayReport};
 use numpy::ndarray::{ArrayView, Dimension, IntoDimension};
 use numpy::{Element, PyArray, PyArrayMethods};
@@ -135,6 +136,14 @@ fn view<'py, T: Element, D: Dimension>(
     Ok(array.as_any().clone())
 }
 
+/// The name of a flow in Python.
+fn flow_name(flow: TapeFlow) -> &'static str {
+    match flow {
+        TapeFlow::Orders => "orders",
+        TapeFlow::VenueDeltas => "venue_deltas",
+    }
+}
+
 /// The methods all results have in common. PyO3 allows a single `#[pymethods]`
 /// block per class, so the class's own methods are passed in.
 macro_rules! result_methods {
@@ -142,6 +151,13 @@ macro_rules! result_methods {
         #[pymethods]
         impl $class {
             $($own)*
+
+            /// What the commands on the tape were: "orders", which have been
+            /// matched, or "venue_deltas", which have been recorded as they are.
+            #[getter]
+            fn flow(&self) -> &'static str {
+                flow_name(self.flow)
+            }
 
             /// Number of rows of the table.
             fn __len__(&self) -> usize {
@@ -196,6 +212,7 @@ macro_rules! result_methods {
 #[pyclass(frozen, module = "lob_engine._core")]
 pub(crate) struct ReplayResult {
     table: Table,
+    flow: TapeFlow,
     report: ReplayReport,
     elapsed_ns: u64,
 }
@@ -204,6 +221,7 @@ impl ReplayResult {
     pub(crate) fn new(report: ReplayReport, elapsed_ns: u64) -> Self {
         Self {
             table: Table(Arc::clone(&report.batch)),
+            flow: report.flow,
             report,
             elapsed_ns,
         }
@@ -265,6 +283,7 @@ result_methods!(ReplayResult {
 #[pyclass(frozen, module = "lob_engine._core")]
 pub(crate) struct FeatureResult {
     table: Table,
+    flow: TapeFlow,
     event_count: u64,
     rejected_commands: u64,
     elapsed_ns: u64,
@@ -274,6 +293,7 @@ impl FeatureResult {
     pub(crate) fn new(report: FeatureReport, elapsed_ns: u64) -> Self {
         Self {
             table: Table(report.batch),
+            flow: report.flow,
             event_count: report.event_count,
             rejected_commands: report.rejected_commands,
             elapsed_ns,
@@ -312,6 +332,7 @@ impl FeatureResult {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
         Ok(Self {
             table: Table(Arc::new(batch)),
+            flow: TapeFlow::Orders,
             event_count: rows as u64,
             rejected_commands: 0,
             elapsed_ns: 0,
@@ -351,6 +372,7 @@ result_methods!(FeatureResult {
 #[pyclass(frozen, module = "lob_engine._core")]
 pub(crate) struct BacktestResult {
     table: Table,
+    flow: TapeFlow,
     summary: BacktestSummary,
     elapsed_ns: u64,
 }
@@ -359,6 +381,7 @@ impl BacktestResult {
     pub(crate) fn new(report: BacktestReport, elapsed_ns: u64) -> Self {
         Self {
             table: Table(report.batch),
+            flow: report.flow,
             summary: report.summary,
             elapsed_ns,
         }

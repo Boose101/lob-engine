@@ -9,7 +9,8 @@
 use std::ops::ControlFlow;
 
 use lob_core::{
-    Command, Event, L2Level, OrderBook, OrderId, Price, Qty, RejectReason, Side, TimeInForce,
+    Command, Event, L2Level, NewOrder, OrderBook, OrderId, Price, Qty, RejectReason, Side,
+    TimeInForce,
 };
 use lob_feed::TradeMark;
 
@@ -30,7 +31,9 @@ const NO_LEVEL: L2Level = L2Level {
 /// How historical trades and cancels move a resting strategy order forward.
 ///
 /// Under every model, trades at a price worse than the order's, and opposite
-/// quotes that reach its price, fill it regardless of the queue.
+/// quotes that reach its price, fill it regardless of the queue. The latter does
+/// not apply while the historical book is locked or crossed, see
+/// [`QueueTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FillModel {
     /// Trades, and cancels of orders known to be ahead, shorten the queue.
@@ -108,12 +111,26 @@ struct Incoming {
     side: Side,
     price: Price,
     qty: u64,
-    /// Whether a remainder joins the book.
-    rests: bool,
+}
+
+impl From<&NewOrder> for Incoming {
+    fn from(order: &NewOrder) -> Self {
+        Self {
+            order_id: order.order_id,
+            side: order.side,
+            price: order.price,
+            qty: order.qty.0,
+        }
+    }
 }
 
 /// An execution announced by a [`TradeMark`]. The command that takes the shares
-/// out of the book follows, and must not be mistaken for a cancel.
+/// out of the book follows, and must not be mistaken for a cancel. Until then the
+/// book still shows them, but nobody can take them any more.
+///
+/// Set by the mark and cleared by the next command that takes quantity away from
+/// the same order or its place. There is one slot, because a tape has nothing
+/// between a mark and its command; another mark overwrites it.
 #[derive(Clone, Copy)]
 struct Pending {
     order_id: OrderId,
@@ -126,13 +143,50 @@ struct Pending {
 /// incoming ones.
 ///
 /// Feed it every command the book accepted, in order and starting from an empty
-/// book. Once warmed up it does not allocate, except to walk more than 1024
-/// price levels at once.
+/// book, no matter whether the book matched it
+/// ([`process`](OrderBook::process)) or recorded it
+/// ([`apply_delta`](OrderBook::apply_delta)). A venue's replacement of an order
+/// goes to [`replace`](Self::replace) instead.
+///
+/// It allocates only to hold more orders than [`new`](Self::new) was told, or to
+/// walk more than 1024 price levels at once, and keeps the room from then on. The
+/// fills go to the caller's vector.
 ///
 /// Strategy orders see historical liquidity but do not move it. What they take
 /// stays marked on the historical order it came from for as long as that order
 /// keeps its place, so nothing can be bought twice. Strategy orders do not trade
 /// with each other.
+///
+/// # Executions
+///
+/// A historical execution reaches the tracker in one of two ways, and is counted
+/// once either way. If the book matched it, it is a [`Event::Trade`] among the
+/// events of the command. If the venue reported it, it is a [`TradeMark`],
+/// passed to [`trade_mark`](Self::trade_mark) *before* the command that takes the
+/// executed shares out of the book. The mark moves the queue and yields the
+/// fills. The tracker then remembers it, so that the reduction or cancel that
+/// follows for the same order does not move the queue again; only what goes
+/// beyond the executed quantity counts as canceled. A strategy order that arrives
+/// between the two can no longer take the executed shares, although the book still
+/// shows them, nor does it queue behind them.
+///
+/// # Locked and crossed books
+///
+/// While the historical book is locked or crossed, orders at prices that should
+/// trade evidently do not, as in a halt or before an auction. The strategy cannot
+/// do better:
+///
+/// * Quotes that reach a resting strategy order do not fill it.
+/// * An arriving strategy order takes nothing. The time in force decides as if
+///   the opposite side were empty: good-til-canceled and post-only orders rest,
+///   immediate-or-cancel is canceled, fill-or-kill is refused with
+///   [`RejectReason::FokInsufficientLiquidity`].
+///
+/// Quotes that are still there once the book is no longer locked or crossed fill
+/// the orders resting by then, at the limit price of these. Reported executions
+/// count at any time.
+///
+/// # Limits
 ///
 /// Fills come from volume that did trade historically, or from quotes that rest
 /// in the book. What an immediate-or-cancel order on the tape failed to get is
@@ -189,13 +243,7 @@ impl QueueTracker {
         fills: &mut Vec<QueueFill>,
     ) {
         let mut incoming = match *command {
-            Command::Add(order) => Some(Incoming {
-                order_id: order.order_id,
-                side: order.side,
-                price: order.price,
-                qty: order.qty.0,
-                rests: matches!(order.tif, TimeInForce::Gtc | TimeInForce::PostOnly),
-            }),
+            Command::Add(order) => Some(Incoming::from(&order)),
             Command::Cancel { .. } | Command::Modify { .. } => None,
         };
         // Trades at one price are handled together: `(maker side, price, qty)`.
@@ -245,7 +293,6 @@ impl QueueTracker {
                             side: old.side,
                             price: new_price,
                             qty: new_qty.0,
-                            rests: true,
                         });
                     }
                 }
@@ -261,22 +308,32 @@ impl QueueTracker {
             }
         }
         self.flush_trades(traded, book, fills);
-        if let Some(order) = incoming.filter(|order| order.rests && order.qty > 0) {
-            let seq = self.take_seq();
-            self.orders.insert(
-                order.order_id,
-                Tracked {
-                    price: order.price,
-                    qty: order.qty,
-                    seq,
-                    depleted: 0,
-                    side: order.side,
-                },
-            );
+        // Neither filled nor canceled: it rests, whatever its time in force.
+        if let Some(order) = incoming.filter(|order| order.qty > 0) {
+            self.join_queue(&order);
         }
-        if self.has_resting() {
-            self.fill_crossed(book, fills);
+        self.fill_crossed(book, fills);
+    }
+
+    /// Follows the replacement of the order `old` by `new`, which `book` has
+    /// carried out in one step, as with [`OrderBook::replace`]. Appends the
+    /// resulting fills to `fills`.
+    ///
+    /// The queue moves as for a cancel followed by an add. But quotes are only
+    /// compared with the strategy's orders once, so the state in between, which
+    /// never existed, fills nothing.
+    pub fn replace(
+        &mut self,
+        old: OrderId,
+        new: &NewOrder,
+        book: &OrderBook,
+        fills: &mut Vec<QueueFill>,
+    ) {
+        if let Some(gone) = self.forget(old) {
+            self.leave_queue(old, &gone, gone.qty);
         }
+        self.join_queue(&Incoming::from(new));
+        self.fill_crossed(book, fills);
     }
 
     /// Follows an execution that the tape reports apart from the command that
@@ -301,6 +358,9 @@ impl QueueTracker {
 
     /// Processes an order arriving from the strategy: takes what it can, then
     /// rests or discards the remainder. Appends one fill per price level.
+    ///
+    /// While `book` is locked or crossed it takes nothing, see
+    /// [above](Self#locked-and-crossed-books).
     ///
     /// # Errors
     /// The reason the exchange would refuse the order, in which case nothing has
@@ -399,6 +459,24 @@ impl QueueTracker {
     fn take_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
+    }
+
+    /// Adds a historical order at the back of its queue.
+    #[inline]
+    fn join_queue(&mut self, order: &Incoming) {
+        // A mark about an earlier order with this id says nothing about this one.
+        self.pending = self.pending.filter(|p| p.order_id != order.order_id);
+        let seq = self.take_seq();
+        self.orders.insert(
+            order.order_id,
+            Tracked {
+                price: order.price,
+                qty: order.qty,
+                seq,
+                depleted: 0,
+                side: order.side,
+            },
+        );
     }
 
     /// Removes a historical order that left the book or lost its place.
@@ -518,9 +596,17 @@ impl QueueTracker {
         queue.retain(|order| order.open_qty > 0);
     }
 
-    /// Fills resting orders whose price the opposite side has reached. The
-    /// historical book does not know that somebody was waiting there.
+    /// Fills resting orders whose price the opposite side has reached, unless the
+    /// historical book is locked or crossed. The book does not know that somebody
+    /// was waiting there.
+    #[inline]
     fn fill_crossed(&mut self, book: &OrderBook, fills: &mut Vec<QueueFill>) {
+        if self.has_resting() && !is_stuck(book) {
+            self.fill_reached(book, fills);
+        }
+    }
+
+    fn fill_reached(&mut self, book: &OrderBook, fills: &mut Vec<QueueFill>) {
         for side in [Side::Bid, Side::Ask] {
             if self.shadow[side as usize].is_empty() {
                 continue;
@@ -530,35 +616,84 @@ impl QueueTracker {
             let Some(best) = self.best_available(side.opposite(), book) else {
                 continue;
             };
-            while let Some(&order) = self.shadow[side as usize].first() {
-                if !is_marketable(side, order.price, best) {
-                    break;
-                }
-                self.shadow[side as usize].remove(0);
+            let queue = &self.shadow[side as usize];
+            let reached = queue.partition_point(|o| is_marketable(side, o.price, best));
+            if reached == 0 {
+                continue;
+            }
+            for order in &queue[..reached] {
                 let filled = ShadowOrder {
                     open_qty: 0,
-                    ..order
+                    ..*order
                 };
                 fills.push(maker_fill(&filled, order.open_qty));
-                self.take_liquidity(side, order.price, order.open_qty, book, |_, _, _| {});
             }
+            self.deplete_for(side, reached, book);
+            self.shadow[side as usize].drain(..reached);
         }
     }
 
-    /// Best price on `side` with liquidity the strategy has not taken yet.
+    /// Marks as taken what the first `count` resting orders of `side` take, one
+    /// after the other and each within its limit.
+    ///
+    /// They come in order of descending priority, so none has a wider limit than
+    /// the one before. Whatever an order leaves behind, because it is satisfied or
+    /// because of its limit, is therefore the best that the next one can hope for,
+    /// and a single walk over the makers serves them all.
+    fn deplete_for(&mut self, side: Side, count: usize, book: &OrderBook) {
+        let (orders, depleted_orders) = (&mut self.orders, &mut self.depleted_orders);
+        let pending = self.pending;
+        let mut takers = self.shadow[side as usize][..count]
+            .iter()
+            .map(|o| (o.price, o.open_qty));
+        let Some((mut limit, mut wanted)) = takers.next() else {
+            return;
+        };
+        let makers = side.opposite();
+        for_each_level(book, makers, &mut self.levels, |level| {
+            if !is_marketable(side, limit, level.price) {
+                return ControlFlow::Break(());
+            }
+            for maker in book.orders_at(makers, level.price) {
+                let Some(tracked) = orders.get_mut(maker.order_id) else {
+                    continue;
+                };
+                let mut left = on_offer(tracked, pending, maker.order_id, tracked.qty);
+                while left > 0 {
+                    let take = left.min(wanted);
+                    *depleted_orders += usize::from(tracked.depleted == 0);
+                    tracked.depleted += take;
+                    left -= take;
+                    wanted -= take;
+                    if wanted == 0 {
+                        let Some(next) = takers.next() else {
+                            return ControlFlow::Break(());
+                        };
+                        (limit, wanted) = next;
+                        if !is_marketable(side, limit, level.price) {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Best price on `side` with liquidity that is still there for the strategy.
     #[inline]
     fn best_available(&mut self, side: Side, book: &OrderBook) -> Option<Price> {
-        if self.depleted_orders == 0 {
+        if self.depleted_orders == 0 && self.pending.is_none() {
             return match side {
                 Side::Bid => book.best_bid(),
                 Side::Ask => book.best_ask(),
             };
         }
-        let orders = &self.orders;
+        let (orders, pending) = (&self.orders, self.pending);
         let mut best = None;
         for_each_level(book, side, &mut self.levels, |level| {
             let mut makers = book.orders_at(side, level.price);
-            if makers.any(|maker| untaken(orders, maker.order_id, maker.qty) > 0) {
+            if makers.any(|maker| untaken(orders, pending, maker.order_id, maker.qty) > 0) {
                 best = Some(level.price);
                 return ControlFlow::Break(());
             }
@@ -569,7 +704,10 @@ impl QueueTracker {
 
     /// Whether at least `needed` can be taken within the order's limit.
     fn available(&mut self, order: &StrategyOrder, needed: u64, book: &OrderBook) -> bool {
-        let orders = &self.orders;
+        if is_stuck(book) {
+            return false;
+        }
+        let (orders, pending) = (&self.orders, self.pending);
         let makers = order.side.opposite();
         let mut missing = needed;
         for_each_level(book, makers, &mut self.levels, |level| {
@@ -577,7 +715,8 @@ impl QueueTracker {
                 return ControlFlow::Break(());
             }
             for maker in book.orders_at(makers, level.price) {
-                missing = missing.saturating_sub(untaken(orders, maker.order_id, maker.qty));
+                missing =
+                    missing.saturating_sub(untaken(orders, pending, maker.order_id, maker.qty));
                 if missing == 0 {
                     return ControlFlow::Break(());
                 }
@@ -589,7 +728,8 @@ impl QueueTracker {
 
     /// Takes up to `qty` from the side opposite to `side`, in price-time order
     /// and within `limit`, and marks it as taken. Calls `on_level(price, qty,
-    /// remaining)` per level that contributed. Returns what is left.
+    /// remaining)` per level that contributed. Returns what is left: everything,
+    /// while the book is locked or crossed.
     fn take_liquidity(
         &mut self,
         side: Side,
@@ -598,7 +738,11 @@ impl QueueTracker {
         book: &OrderBook,
         mut on_level: impl FnMut(Price, u64, u64),
     ) -> u64 {
+        if is_stuck(book) {
+            return qty;
+        }
         let (orders, depleted_orders) = (&mut self.orders, &mut self.depleted_orders);
+        let pending = self.pending;
         let makers = side.opposite();
         let mut remaining = qty;
         for_each_level(book, makers, &mut self.levels, |level| {
@@ -610,7 +754,7 @@ impl QueueTracker {
                 let Some(tracked) = orders.get_mut(maker.order_id) else {
                     continue;
                 };
-                let take = remaining.min(tracked.qty.saturating_sub(tracked.depleted));
+                let take = remaining.min(on_offer(tracked, pending, maker.order_id, tracked.qty));
                 if take > 0 {
                     *depleted_orders += usize::from(tracked.depleted == 0);
                     tracked.depleted += take;
@@ -653,10 +797,27 @@ fn share(volume: u64, open: u64, level: u128) -> u64 {
     u64::try_from(share).unwrap_or(u64::MAX)
 }
 
-/// Quantity of a historical order that the strategy has not taken.
-fn untaken(orders: &OrderMap, order_id: OrderId, qty: Qty) -> u64 {
-    let depleted = orders.get(order_id).map_or(0, |order| order.depleted);
-    qty.0.saturating_sub(depleted)
+/// Whether the historical book is in a state in which nothing trades by itself.
+#[inline]
+fn is_stuck(book: &OrderBook) -> bool {
+    book.is_locked() || book.is_crossed()
+}
+
+/// What the strategy can take of `qty` units of a historical order: neither what
+/// it has taken already, nor what a trade mark has announced as executed.
+#[inline]
+fn on_offer(order: &Tracked, pending: Option<Pending>, order_id: OrderId, qty: u64) -> u64 {
+    let executed = pending
+        .filter(|p| p.order_id == order_id)
+        .map_or(0, |p| p.qty);
+    qty.saturating_sub(order.depleted).saturating_sub(executed)
+}
+
+/// As [`on_offer`], for an order still to be looked up.
+fn untaken(orders: &OrderMap, pending: Option<Pending>, order_id: OrderId, qty: Qty) -> u64 {
+    orders
+        .get(order_id)
+        .map_or(qty.0, |order| on_offer(order, pending, order_id, qty.0))
 }
 
 fn level_total(book: &OrderBook, side: Side, price: Price) -> u64 {

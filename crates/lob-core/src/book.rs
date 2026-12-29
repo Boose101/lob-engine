@@ -1,4 +1,5 @@
-//! The matching engine (RFC 0001 §1.5).
+//! Order book storage and the matching engine (RFC 0001 §1.5). The operations
+//! that apply venue deltas without matching are in [`state`].
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -15,6 +16,7 @@ use crate::types::{OrderId, Price, Qty, Side, StpMode, TimeInForce, Timestamp};
 
 #[cfg(test)]
 mod model_tests;
+mod state;
 
 /// Aggregated view of one price level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,6 +40,37 @@ impl From<&PriceLevel> for L2Level {
 }
 
 /// Deterministic, single-writer, price-time priority limit order book.
+///
+/// # Two roles
+///
+/// The same storage serves two purposes, which differ in who decides what
+/// trades:
+///
+/// * **Matching engine** ([`MatchingEngine`](crate::MatchingEngine)):
+///   [`process`](Self::process) takes *requests* and decides itself. Crossing
+///   orders trade, so it never leaves an uncrossed book locked or crossed.
+/// * **Book state** ([`BookState`](crate::BookState)):
+///   [`insert`](Self::insert), [`reduce`](Self::reduce),
+///   [`remove`](Self::remove), [`replace`](Self::replace) and
+///   [`apply_delta`](Self::apply_delta) record what a venue *reports* to have
+///   happened. They never match, and accept states that are
+///   [locked](Self::is_locked) or [crossed](Self::is_crossed), as they occur
+///   around halts and auctions.
+///
+/// Use one role per book. Feeding a venue's messages to `process` would trade
+/// orders that did not trade, and later messages about them would fail. Mixing
+/// is memory-safe and keeps every guarantee about errors, but a crossed book
+/// stays crossed until something takes or removes the orders responsible.
+///
+/// # Quantities
+///
+/// The total of a price level is a `u64`. Every operation that would add to a
+/// level checks the new total first and fails with
+/// [`RejectReason::InvalidQty`], changing nothing, if it overflows. Totals never
+/// wrap or saturate, and cannot underflow, because they are always the exact sum
+/// of the orders in the level.
+///
+/// # Dense window
 ///
 /// Prices in the [`LADDER_TICKS`](crate::LADDER_TICKS) ticks starting at
 /// [`base_price`](Self::base_price) are served from a dense ladder. All other
@@ -122,8 +155,8 @@ impl OrderBook {
     ///   lock is rejected and stays as it was. Otherwise the order leaves its
     ///   queue and behaves like an incoming order with its stored `StpMode`: it
     ///   matches if it crosses, and the remainder joins the tail of the target
-    ///   level. (Only `Gtc` and `PostOnly` orders ever rest, so a remainder is
-    ///   discarded only by self-trade prevention.)
+    ///   level. (`Ioc` and `Fok` no longer mean anything once an order rests, so
+    ///   a remainder is discarded only by self-trade prevention.)
     ///
     /// # Self-trade prevention
     ///
@@ -140,7 +173,14 @@ impl OrderBook {
     /// `PostOnlyWouldCross` or `FokInsufficientLiquidity`, then `InvalidQty` if
     /// a level's total quantity would overflow `u64`, then `BookFull`. The last
     /// two apply only to orders that would rest: a full book still accepts
-    /// orders that take liquidity.
+    /// orders that take liquidity, and lets them rest a remainder, for which
+    /// they have made room themselves. A `Modify` keeps the room it has and is
+    /// never refused with `BookFull`. (In a book that venue deltas have left
+    /// crossed, the overflow check covers crossing orders too, at their full
+    /// quantity.)
+    ///
+    /// Everything is checked before the first change, so a command that has
+    /// emitted an event cannot fail any more.
     pub fn process(&mut self, cmd: Command, sink: &mut impl EventSink) -> Result<(), RejectReason> {
         match cmd {
             Command::Add(order) => self.add(&order, sink),
@@ -165,13 +205,14 @@ impl OrderBook {
             TimeInForce::Fok if !self.can_fill(order) => {
                 return Err(RejectReason::FokInsufficientLiquidity)
             }
-            // Room is needed only if nothing crosses. An order that crosses
-            // rests a remainder only after emptying every crossing level, which
-            // frees at least one slot and index entry; and since the book was
-            // not crossed, its own side has no level at that price to overflow.
-            TimeInForce::Gtc | TimeInForce::PostOnly if !crosses => {
+            TimeInForce::Gtc | TimeInForce::PostOnly => {
+                // Matters to a crossing order only if venue deltas have left the
+                // book crossed. Otherwise its own side has no level there.
                 self.check_level_total(order.side, order.price, 0, order.qty)?;
-                if !(self.slab.reserve_one() && self.index.reserve_one()) {
+                // Room is needed only if nothing crosses. An order that crosses
+                // rests a remainder only after emptying every crossing level,
+                // which frees at least one slot and index entry.
+                if !crosses && !(self.slab.reserve_one() && self.index.reserve_one()) {
                     return Err(RejectReason::BookFull);
                 }
             }
@@ -246,12 +287,13 @@ impl OrderBook {
             return Ok(());
         }
 
-        if !self.crosses(old.side, new_price) {
-            let leaving = if new_price == old.price { old.qty.0 } else { 0 };
-            self.check_level_total(old.side, new_price, leaving, new_qty)?;
-        } else if old.tif == TimeInForce::PostOnly {
+        if old.tif == TimeInForce::PostOnly && self.crosses(old.side, new_price) {
             return Err(RejectReason::PostOnlyWouldCross);
         }
+        // As in `add`, this can only fail for a crossing order if the book was
+        // crossed before.
+        let leaving = if new_price == old.price { old.qty.0 } else { 0 };
+        self.check_level_total(old.side, new_price, leaving, new_qty)?;
 
         // Nothing below can fail: the order keeps its slot and index entry.
         sink.on_event(modified(true));
@@ -515,9 +557,16 @@ impl OrderBook {
         self.queue(level.map_or(SlabIndex::NONE, |l| l.head))
     }
 
-    /// Asserts every internal invariant.
+    /// Asserts every internal invariant, and that the book is not crossed.
     #[cfg(test)]
     fn check(&self) {
+        self.check_structure();
+        assert!(!self.is_locked() && !self.is_crossed(), "{self:?}");
+    }
+
+    /// Asserts every invariant that also holds for locked and crossed books.
+    #[cfg(test)]
+    fn check_structure(&self) {
         self.slab.check();
         self.index.check();
         let orders: usize = self.sides.iter().map(|side| side.check(&self.slab)).sum();
@@ -529,9 +578,6 @@ impl OrderBook {
                     assert_eq!(self.order(order.order_id), Some(order));
                 }
             }
-        }
-        if let (Some(bid), Some(ask)) = (self.best_bid(), self.best_ask()) {
-            assert!(bid < ask, "book is crossed: {bid:?} >= {ask:?}");
         }
     }
 }

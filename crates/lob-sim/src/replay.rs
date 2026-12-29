@@ -6,11 +6,11 @@ use arrow_array::{RecordBatch, UInt64Array};
 use arrow_buffer::NullBufferBuilder;
 use lob_core::{CapacityError, CapacityPolicy, Event, OrderBook, Price, LADDER_TICKS};
 use lob_feed::tape::KIND_ADD;
-use lob_feed::{TapeEvent, TapeView};
+use lob_feed::{TapeFlow, TapeView};
 
 use crate::batch::{metadata, BatchBuilder};
 use crate::error::SimError;
-use crate::source::ClockedSource;
+use crate::source::{ClockedSource, MarketEvent};
 
 /// Resting orders pre-warmed for unless configured otherwise.
 pub(crate) const DEFAULT_CAPACITY: usize = 1 << 14;
@@ -44,9 +44,12 @@ impl Default for ReplayConfig {
 /// Result of [`replay_tape`].
 #[derive(Debug, Clone)]
 pub struct ReplayReport {
-    /// One row per execution, be it a match in the book or a trade mark.
+    /// One row per execution: a trade mark, or on a tape of orders also a match
+    /// in the book.
     pub batch: Arc<RecordBatch>,
-    /// Events replayed.
+    /// Whether the tape's commands were matched or recorded.
+    pub flow: TapeFlow,
+    /// Records replayed.
     pub event_count: u64,
     /// Commands the book refused.
     pub rejected_commands: u64,
@@ -92,6 +95,12 @@ pub fn suggest_base_price(tape: &TapeView<'_>) -> Price {
 
 /// Replays a tape through an [`OrderBook`] and collects the executions.
 ///
+/// What a command does depends on the [`TapeFlow`] in the
+/// tape's header. Venue deltas are recorded without matching, so the executions
+/// are exactly the tape's trade marks, and the book may be locked or crossed in
+/// between or at the end. If the tape was written without trade marks, there are
+/// no executions. Orders are matched, and the matches are executions.
+///
 /// # Errors
 /// [`SimError::InvalidConfig`], or the first problem with the tape's records.
 pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayReport, SimError> {
@@ -104,6 +113,7 @@ pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayRe
         .unwrap_or_else(|| suggest_base_price(&tape));
     let mut book = new_book(policy, centre)?;
     let mut events = Vec::with_capacity(1024);
+    let flow = tape.flow();
     let mut source = ClockedSource::new(tape.iter());
     let (mut event_count, mut rejected_commands) = (0, 0);
 
@@ -125,12 +135,12 @@ pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayRe
     };
 
     while let Some((now, event)) = source.next()? {
-        event_count += 1;
+        event_count += event.records();
         match event {
-            TapeEvent::Command { command, .. } => {
+            MarketEvent::Update(update) => {
                 events.clear();
-                if book.process(command, &mut events).is_err() {
-                    rejected_commands += 1;
+                if update.apply(&mut book, flow, &mut events).is_err() {
+                    rejected_commands += update.records();
                 }
                 for event in &events {
                     if let Event::Trade {
@@ -146,7 +156,7 @@ pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayRe
                     }
                 }
             }
-            TapeEvent::TradeMark(mark) => {
+            MarketEvent::TradeMark(mark) => {
                 let aggressor = mark.maker_side.opposite();
                 add_row(
                     now,
@@ -157,7 +167,7 @@ pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayRe
                     aggressor,
                 );
             }
-            TapeEvent::SystemEvent { .. } => {}
+            MarketEvent::SystemEvent => {}
         }
     }
 
@@ -172,6 +182,7 @@ pub fn replay_tape(tape: TapeView<'_>, config: &ReplayConfig) -> Result<ReplayRe
     batch.u8("aggressor_side", aggressors);
     Ok(ReplayReport {
         batch: batch.finish(metadata(&tape.header().meta()))?,
+        flow,
         event_count,
         rejected_commands,
         fill_count,

@@ -1,20 +1,30 @@
 //! Zero-allocation gate for the simulator (RFC 0002 section 4).
 //!
-//! After a warm-up, 500,000 steps of `SimEngine` over a memory-mapped tape, with a quoting strategy and
-//! latency on both links must not allocate or reallocate at all.
+//! After a warm-up, 500,000 steps of `SimEngine` over a memory-mapped tape, with a
+//! quoting strategy and latency on both links, must not allocate or reallocate at
+//! all. That goes for tapes of orders and of venue deltas. The workload stays
+//! within the initial room of every buffer listed at `SimEngine`; the gate does not
+//! claim anything about bursts beyond it.
 //!
 //! Built with `harness = false`: `main` is the only thread, so every counted
 //! allocation belongs to the code under test.
+
+mod common;
+#[path = "../../lob-bench/src/temp_tape.rs"]
+mod temp_tape;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use lob_feed::{MmapTapeReader, SyntheticConfig, SyntheticFeed, TapeMeta, TapeWriter};
+use lob_core::Price;
+use lob_feed::tape::FLAG_VENUE_DELTAS;
+use lob_feed::{MmapTapeReader, SyntheticConfig, SyntheticFeed, TapeEvent, TapeFlow, TapeMeta};
 use lob_sim::{
     FillModel, FixedLatency, FixedSpreadMarketMaker, LatencyModel, LogNormalLatency,
     MarketMakerParams, SimConfig, SimEngine,
 };
+use temp_tape::map_new_tape;
 
 const WARMUP: usize = 50_000;
 const MEASURED: usize = 500_000;
@@ -112,16 +122,40 @@ fn main() {
         count: (WARMUP + MEASURED) as u64,
         ..SyntheticConfig::default()
     };
-    let feed = SyntheticFeed::new(config).expect("valid configuration");
-    let path = std::env::temp_dir().join(format!("lob-sim-zero-alloc-{}.lob", std::process::id()));
-    let mut writer = TapeWriter::create(&path, TapeMeta::default()).expect("writable directory");
-    for record in feed {
-        writer.write_record(&record).expect("disk has room");
-    }
-    drop(writer.finish().expect("disk has room"));
-    let tape = MmapTapeReader::open(&path).expect("tape was just written");
-    // The mapping outlives the directory entry.
-    std::fs::remove_file(&path).expect("file exists");
+    // Generated twice instead of kept, so that setting up needs little memory.
+    let events = || {
+        let feed = SyntheticFeed::new(config).expect("valid configuration");
+        feed.map(|record| record.event().expect("valid record"))
+    };
+    let tape = map_new_tape(TapeMeta::default(), |writer| {
+        for event in events() {
+            writer.write_event(event)?;
+        }
+        Ok(())
+    })
+    .expect("temporary directory has room");
+    let meta = TapeMeta {
+        flags: FLAG_VENUE_DELTAS,
+        ..TapeMeta::default()
+    };
+    let mut replacements = 0;
+    let venue = map_new_tape(meta, |writer| {
+        let mut result = Ok(());
+        let base = Price(config.base_price.0 - 2_048);
+        common::venue_reports(events(), base, |event| {
+            replacements += u32::from(matches!(event, TapeEvent::Replaced { .. }));
+            if result.is_ok() {
+                result = writer.write_event(event);
+            }
+        });
+        Ok(result?)
+    })
+    .expect("temporary directory has room");
+    assert_eq!(venue.view().flow(), TapeFlow::VenueDeltas);
+    assert!(
+        replacements > 1_000,
+        "the venue tape hardly replaces orders"
+    );
 
     let jitter = LogNormalLatency {
         mu: 9.0,
@@ -134,5 +168,13 @@ fn main() {
     gate("latency", &tape, jitter, jitter, FillModel::ExactL3Fifo);
     gate("conservative", &tape, none, jitter, FillModel::Conservative);
     gate("pro rata", &tape, none, jitter, FillModel::ProRata);
+    gate("venue", &venue, none, none, FillModel::ExactL3Fifo);
+    gate(
+        "venue, latency",
+        &venue,
+        jitter,
+        jitter,
+        FillModel::ExactL3Fifo,
+    );
     println!("zero_alloc: ok");
 }

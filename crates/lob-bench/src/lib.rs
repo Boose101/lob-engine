@@ -4,10 +4,13 @@
 //! of the latency distribution. The microbenchmarks live in `benches/`, the
 //! replay harness of RFC 0001 section 3.3 in `src/bin/replay_bench.rs`.
 
-#![forbid(unsafe_code)]
+// The only exception is the mapping call in `temp_tape`.
+#![deny(unsafe_code)]
 
 pub mod affinity;
 pub mod rng;
+#[allow(unsafe_code)]
+pub mod temp_tape;
 pub mod workload;
 
 use hdrhistogram::Histogram;

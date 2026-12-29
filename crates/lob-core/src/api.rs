@@ -31,7 +31,8 @@ pub struct NewOrder {
     pub timestamp: Timestamp,
 }
 
-/// Input to [`OrderBook::process`](crate::OrderBook::process).
+/// Input to [`OrderBook::process`](crate::OrderBook::process), and in its
+/// non-matching reading to [`OrderBook::apply_delta`](crate::OrderBook::apply_delta).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Command {
     /// Submit a new order.
@@ -120,7 +121,7 @@ pub enum RejectReason {
     /// The price is [`Price::INVALID`].
     InvalidPrice,
     /// The quantity is zero, or resting it would overflow the `u64` total of
-    /// its price level.
+    /// its price level, or a reported reduction exceeds the open quantity.
     InvalidQty,
     /// No resting order has this id.
     OrderNotFound,
@@ -138,7 +139,7 @@ impl fmt::Display for RejectReason {
             Self::InvalidOrderId => "order id 0 is reserved",
             Self::DuplicateOrderId => "order id is already resting",
             Self::InvalidPrice => "invalid price",
-            Self::InvalidQty => "quantity is zero or overflows its price level",
+            Self::InvalidQty => "quantity is zero or out of range",
             Self::OrderNotFound => "order not found",
             Self::BookFull => "book is full",
             Self::PostOnlyWouldCross => "post-only order would cross or lock the book",
@@ -151,8 +152,28 @@ impl std::error::Error for RejectReason {}
 
 /// Receives events in the order they happen.
 ///
-/// The caller owns the buffer, so a pre-allocated sink keeps the hot path free
-/// of allocation.
+/// The caller owns the buffer, so reporting events allocates only if the sink
+/// does. A `Vec` does not as long as it has room for the events of one command
+/// (see below for how many) and is cleared in between. The book itself is another
+/// matter: it can allocate when it grows under [`CapacityPolicy::Growable`], and
+/// for price levels outside its [dense window](crate::OrderBook#dense-window).
+///
+/// # Delivery cannot fail
+///
+/// [`on_event`](Self::on_event) returns nothing, and the book does not ask
+/// whether the event was kept. By the time it is called the command has passed
+/// every check and will be carried out completely, so there is nothing left that
+/// a sink could veto.
+///
+/// A sink of limited size that is full must therefore deal with the event by
+/// itself: drop it, and remember that it did so if the caller needs to know. The
+/// book is correct either way; only the report has a gap. To never get there,
+/// drain the sink between commands and size it for the largest one. A command
+/// emits at most one event per resting order it trades with or cancels, plus
+/// two.
+///
+/// A sink must not panic. Some events are emitted while the book is being
+/// changed, so a book whose sink has panicked must be discarded.
 pub trait EventSink {
     /// Called once per event.
     fn on_event(&mut self, event: Event);

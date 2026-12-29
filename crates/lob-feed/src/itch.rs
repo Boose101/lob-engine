@@ -73,6 +73,39 @@ pub enum ParseError {
     InvalidTickDivisor,
     /// A ticker is not 1 to 8 printable ASCII characters without spaces.
     InvalidSymbol,
+    /// No ticker is configured and the input is about more than one security.
+    MultipleSymbols {
+        /// The security everything before was about.
+        first: Security,
+        /// The other one.
+        second: Security,
+    },
+    /// A message about the configured ticker's locate code names another ticker.
+    SymbolMismatch {
+        /// The configured ticker.
+        expected: Symbol,
+        /// The security according to the message.
+        found: Security,
+    },
+}
+
+/// A security as the input identifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Security {
+    /// Locate code.
+    pub stock_locate: u16,
+    /// Ticker, or [`Symbol::NONE`] if the input has not given it so far.
+    pub symbol: Symbol,
+}
+
+impl fmt::Display for Security {
+    /// The ticker, if known, and the locate code.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.symbol != Symbol::NONE {
+            write!(f, "{} ", self.symbol)?;
+        }
+        write!(f, "(stock locate {})", self.stock_locate)
+    }
 }
 
 impl fmt::Display for ParseError {
@@ -126,6 +159,15 @@ impl fmt::Display for ParseError {
             Self::InvalidSymbol => {
                 f.write_str("symbol must be 1 to 8 printable ASCII characters without spaces")
             }
+            Self::MultipleSymbols { first, second } => write!(
+                f,
+                "input contains several securities, {first} and {second}; \
+                 choose one by its symbol"
+            ),
+            Self::SymbolMismatch { expected, found } => write!(
+                f,
+                "input uses the locate code of {expected} for another security, {found}"
+            ),
         }
     }
 }
@@ -227,6 +269,12 @@ impl Symbol {
         let mut padded = [b' '; 8];
         padded[..bytes.len()].copy_from_slice(bytes);
         Ok(Self(padded))
+    }
+
+    /// Whether this names no ticker: nothing but padding.
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        self.0.iter().all(|b| matches!(b, b' ' | 0))
     }
 }
 

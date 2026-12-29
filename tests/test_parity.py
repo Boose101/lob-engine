@@ -136,6 +136,20 @@ def test_backtest_with_trades_reported_apart(tmp_path, fill_model):
     assert fills > 100
 
 
+@pytest.mark.parametrize("fill_model", FILL_MODELS)
+def test_replacements_are_single_changes(tmp_path, fill_model):
+    """Orders that move are reported as a cancel and an add that belong together."""
+    fills = 0
+    for seed in range(4):
+        records = random_records(seed, 1_500, traded_apart=True, replacements=True)
+        assert sum(r.aux == ref.REPLACED and r.kind == ref.CANCEL for r in records) > 50
+        path = ref.write_tape(tmp_path / f"{seed}.lob", records, ref.VENUE_DELTAS)
+        assert_features_match(path, 3)
+        want = assert_backtest_matches(path, 100, 200, fill_model, qty=5)
+        fills += sum(row[2] == ref.FILL for row in want.log)
+    assert fills > 100
+
+
 def test_backtest_on_a_synthetic_tape(tmp_path):
     path = tmp_path / "t.lob"
     lob_engine.generate_synthetic_tape(

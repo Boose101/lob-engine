@@ -7,7 +7,7 @@ use lob_core::{
     CapacityPolicy, Command, Event, EventSink, L2Level, OrderBook, OrderId, Price, Qty,
     RejectReason, Side,
 };
-use lob_feed::{TapeEvent, TapeView};
+use lob_feed::{TapeFlow, TapeView};
 
 use crate::batch::{metadata, EventKind, EventLog, LogEntry};
 use crate::error::SimError;
@@ -15,10 +15,17 @@ use crate::latency::{Due, LatencyModel, Link};
 use crate::queue::{FillModel, QueueFill, QueueTracker};
 use crate::replay::{check_capacity, new_book, suggest_base_price, DEFAULT_CAPACITY};
 use crate::rng::SimRng;
-use crate::source::{ClockedSource, MarketSource};
+use crate::source::{ClockedSource, MarketEvent, MarketSource, Update};
 use crate::strategy::{
     ActionBuffer, FillEvent, OpenOrder, SimContext, Strategy, StrategyAction, StrategyOrder,
 };
+
+/// Events per market event that fit in the engine's buffer at first.
+const EVENTS_CAPACITY: usize = 1024;
+/// Fills per market event or arriving order that fit at first.
+const FILLS_CAPACITY: usize = 1024;
+/// Actions per callback that fit at first.
+const ACTIONS_CAPACITY: usize = 64;
 
 /// What happens first when the market and the strategy act at the same time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -73,7 +80,8 @@ impl Default for SimConfig {
 /// Headline numbers of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BacktestSummary {
-    /// Market events replayed, including trade marks and system events.
+    /// Market events replayed, including trade marks and system events. A
+    /// replacement counts as the two records it is made of.
     pub event_count: u64,
     /// Historical commands the book refused.
     pub rejected_commands: u64,
@@ -106,10 +114,10 @@ enum Report {
 /// A message on the feed link.
 #[derive(Clone, Copy)]
 enum Observation {
-    /// A command that changed the exchange's book. If `notify` is not set,
+    /// An update that changed the exchange's book. If `notify` is not set,
     /// reports about its consequences and then a `BookUpdate` follow.
     Market {
-        command: Command,
+        update: Update,
         notify: bool,
     },
     BookUpdate,
@@ -244,26 +252,26 @@ impl EventSink for Discard {
 /// tells that it was a modify to the order's current price and quantity.
 #[inline]
 pub(crate) fn changes_book(events: &[Event], unchanged_modify: bool) -> bool {
-    // An immediate-or-cancel order that found nothing.
+    // An immediate-or-cancel order that found nothing. Only matching does that.
     let missed = matches!(events, [Event::Accepted { order_id }, Event::Canceled { order_id: canceled, .. }]
         if order_id == canceled);
     !(missed || unchanged_modify)
 }
 
-/// Whether `command` is a modify that asks for what is already there. Must be
-/// evaluated before the command is processed.
+/// Whether `update` is a modify that asks for what is already there. Must be
+/// evaluated before it is applied.
 #[inline]
-pub(crate) fn is_unchanged_modify(book: &OrderBook, command: &Command) -> bool {
-    match *command {
-        Command::Modify {
+pub(crate) fn is_unchanged_modify(book: &OrderBook, update: &Update) -> bool {
+    match *update {
+        Update::Command(Command::Modify {
             order_id,
             new_price,
             new_qty,
             ..
-        } => book
+        }) => book
             .order(order_id)
             .is_some_and(|order| order.price == new_price && order.qty == new_qty),
-        Command::Add(_) | Command::Cancel { .. } => false,
+        _ => false,
     }
 }
 
@@ -275,20 +283,54 @@ pub(crate) fn is_unchanged_modify(book: &OrderBook, command: &Command) -> bool {
 /// carries orders and cancels back. Each link delays messages by its own
 /// [`LatencyModel`] and keeps them in order.
 ///
+/// The historical book only ever contains historical orders. If the source is a
+/// venue's report ([`TapeFlow::VenueDeltas`]), it is recorded without matching,
+/// at the exchange and in the strategy's view alike, so the book can be locked or
+/// crossed for a while. If it is order flow, it is matched. The strategy's own
+/// orders are matched against the book by the [`QueueTracker`] in either case,
+/// except while the book is locked or crossed.
+///
+/// An order that the venue replaces by another
+/// ([`TapeEvent::Replaced`](lob_feed::TapeEvent::Replaced)) is one update of both
+/// books and one notification. Nothing can happen in between.
+///
 /// Things happen in order of time. Simultaneous market and strategy events are
 /// ordered by [`TieBreak`], simultaneous strategy messages by when they were
 /// sent. The simulation ends with the last market event: messages still in
 /// flight then are lost.
 ///
 /// With feed latency, the strategy sees a second book that lags behind the
-/// exchange's, so nothing from the future leaks into its decisions.
+/// exchange's, so nothing from the future leaks into its decisions. That holds
+/// for everything in [`SimContext`]. The exchange's own [`book`](Self::book) is
+/// what arriving orders are matched against.
 ///
-/// After warm-up, [`step`](Self::step) does not allocate as long as the
-/// capacities in [`SimConfig`] and the book's dense price window suffice.
+/// # Allocation
+///
+/// All buffers are allocated up front, grow on demand and never shrink.
+/// [`step`](Self::step) does not allocate as long as none of these exceeds both
+/// its initial room and its own maximum so far:
+///
+/// | Buffer | Initial room |
+/// |---|---|
+/// | historical orders resting at once | [`capacity`](SimConfig::capacity) |
+/// | price levels outside the book's dense window | none: each one may allocate |
+/// | book events per market event | 1024. Recording emits at most 2, matching one per maker taken and two more |
+/// | fills per market event or arriving order | 1024. One per resting strategy order and price traded, or per level that an arriving order takes |
+/// | price levels walked at once to match strategy orders | 1024 |
+/// | actions per callback of the strategy | 64 |
+/// | strategy orders resting per side | [`open_orders`](SimConfig::open_orders) |
+/// | strategy orders open, in flight included | twice `open_orders` |
+/// | messages in flight per link | [`in_flight`](SimConfig::in_flight) |
+/// | log entries in total | [`log_capacity`](SimConfig::log_capacity) |
+///
+/// The strategy's and the source's own allocations come on top. A quiet warm-up
+/// proves nothing about a later burst: the first sweep through more than a
+/// thousand orders still grows a buffer, once.
 pub struct SimEngine<M, S, F, O> {
     source: ClockedSource<M>,
+    flow: TapeFlow,
     /// The next market event and its time.
-    next: Option<(u64, TapeEvent)>,
+    next: Option<(u64, MarketEvent)>,
     /// Time of the last market event so far.
     clock: u64,
     market_first: bool,
@@ -362,15 +404,17 @@ where
             qty: Qty(0),
             order_count: 0,
         };
+        let source = ClockedSource::new(source);
         let mut engine = Self {
-            source: ClockedSource::new(source),
+            flow: source.flow(),
+            source,
             next: None,
             clock: 0,
             market_first: config.tie_break == TieBreak::MarketFirst,
             book: new_book(policy, config.base_price)?,
-            events: Vec::with_capacity(1024),
+            events: Vec::with_capacity(EVENTS_CAPACITY),
             tracker: QueueTracker::new(config.fill_model, config.capacity, config.open_orders),
-            fills: Vec::with_capacity(1024),
+            fills: Vec::with_capacity(FILLS_CAPACITY),
             account: Account::default(),
             log: EventLog::with_capacity(config.log_capacity),
             summary: BacktestSummary::default(),
@@ -378,7 +422,7 @@ where
             orders,
             seq: 0,
             strategy,
-            actions: ActionBuffer::with_capacity(64),
+            actions: ActionBuffer::with_capacity(ACTIONS_CAPACITY),
             view: StrategyView {
                 position: 0,
                 cash: 0,
@@ -491,12 +535,12 @@ where
         self.log.into_batch(metadata(meta))
     }
 
-    fn market_event(&mut self, now: u64, event: TapeEvent) -> Result<(), SimError> {
-        self.summary.event_count += 1;
+    fn market_event(&mut self, now: u64, event: MarketEvent) -> Result<(), SimError> {
+        self.summary.event_count += event.records();
         self.fills.clear();
-        let command = match event {
-            TapeEvent::Command { command, .. } => command,
-            TapeEvent::TradeMark(mark) => {
+        let update = match event {
+            MarketEvent::Update(update) => update,
+            MarketEvent::TradeMark(mark) => {
                 self.tracker.trade_mark(&mark, &self.book, &mut self.fills);
                 if !self.fills.is_empty() {
                     self.settle(now)?;
@@ -504,16 +548,24 @@ where
                 }
                 return Ok(());
             }
-            TapeEvent::SystemEvent { .. } => return Ok(()),
+            MarketEvent::SystemEvent => return Ok(()),
         };
-        let unchanged = is_unchanged_modify(&self.book, &command);
+        let unchanged = is_unchanged_modify(&self.book, &update);
         self.events.clear();
-        if self.book.process(command, &mut self.events).is_err() {
-            self.summary.rejected_commands += 1;
+        let applied = update.apply(&mut self.book, self.flow, &mut self.events);
+        if applied.is_err() {
+            self.summary.rejected_commands += update.records();
             return Ok(());
         }
-        self.tracker
-            .apply(&command, &self.events, &self.book, &mut self.fills);
+        match &update {
+            Update::Command(command) => {
+                self.tracker
+                    .apply(command, &self.events, &self.book, &mut self.fills);
+            }
+            Update::Replace { old, new } => {
+                self.tracker.replace(*old, new, &self.book, &mut self.fills);
+            }
+        }
         self.settle(now)?;
         if !changes_book(&self.events, unchanged) {
             return Ok(());
@@ -523,7 +575,7 @@ where
         // about its fills when it reacts to the update.
         let notify = self.fills.is_empty();
         if self.delayed_book.is_some() {
-            self.publish(now, Observation::Market { command, notify });
+            self.publish(now, Observation::Market { update, notify });
         } else {
             self.view.refresh(&self.book);
             if notify {
@@ -689,13 +741,14 @@ where
     fn observe(&mut self, now: u64, observation: Observation) {
         let mut notify = matches!(observation, Observation::BookUpdate);
         if let Observation::Market {
-            command,
+            update,
             notify: at_once,
         } = observation
         {
             if let Some(book) = &mut self.delayed_book {
                 // Accepted by the exchange's book, so also by its replica.
-                let _ = book.process(command, &mut Discard);
+                let applied = update.apply(book, self.flow, &mut Discard);
+                debug_assert!(applied.is_ok(), "the delayed book diverged: {applied:?}");
                 self.view.refresh(book);
             }
             notify = at_once;
@@ -755,11 +808,17 @@ pub struct BacktestConfig {
 pub struct BacktestReport {
     /// The event log: one row per accepted order, fill, cancel and refusal.
     pub batch: Arc<RecordBatch>,
+    /// Whether the tape's commands were matched or recorded.
+    pub flow: TapeFlow,
     /// Headline numbers.
     pub summary: BacktestSummary,
 }
 
 /// Runs a strategy over a whole tape.
+///
+/// On a tape of venue deltas that was written without trade marks, executions
+/// cannot be told from cancels. Resting strategy orders then only fill when an
+/// opposite quote reaches them, and queues appear to shrink by cancels.
 ///
 /// # Errors
 /// As for [`SimEngine::new`] and [`SimEngine::step`].
@@ -779,6 +838,7 @@ pub fn run_backtest(
     let mut engine = SimEngine::new(tape.iter(), strategy, feed_latency, order_latency, &sim)?;
     engine.run()?;
     Ok(BacktestReport {
+        flow: tape.flow(),
         summary: engine.summary(),
         batch: engine.into_batch(&tape.header().meta())?,
     })

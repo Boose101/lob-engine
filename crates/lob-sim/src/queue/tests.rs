@@ -399,6 +399,123 @@ fn order_arriving_between_a_mark_and_its_command() {
     assert_eq!(market.ahead(BID), [0]);
 }
 
+#[test]
+fn executed_shares_are_not_on_offer() {
+    let mut market = Market::new(FillModel::ExactL3Fifo);
+    market.add(11, BID, 100, 10);
+    market.add(12, BID, 99, 5);
+    let ioc = TimeInForce::Ioc;
+    market.submit(1, ASK, 100, 3, ioc).unwrap();
+    assert_eq!(market.take_fills(), [(1, 100, 3, 0)]);
+    let (tracker, fills) = (&mut market.tracker, &mut market.fills);
+    tracker.trade_mark(&mark(11, 100, 5), &market.book, fills);
+    // 10 less the 3 taken and the 5 executed.
+    let fok = TimeInForce::Fok;
+    let killed = Err(RejectReason::FokInsufficientLiquidity);
+    assert_eq!(market.submit(2, ASK, 100, 3, fok), killed);
+    let placement = market.submit(3, ASK, 100, 4, ioc).unwrap();
+    assert_eq!(placement.canceled, 2);
+    assert_eq!(market.take_fills(), [(3, 100, 2, 2)]);
+    // Nothing is left at 100, so an offer there locks nothing.
+    market.rest(4, ASK, 100, 1);
+    let locks = Err(RejectReason::PostOnlyWouldCross);
+    assert_eq!(market.submit(5, ASK, 99, 1, TimeInForce::PostOnly), locks);
+    // An unrelated command does not put the shares back on offer...
+    market.add(13, ASK, 120, 1);
+    assert!(market.fills.is_empty());
+    // ... and neither does the reduction: 5 remain, all of them taken.
+    market.modify(11, 100, 5);
+    assert!(market.fills.is_empty());
+    market.add(14, BID, 100, 1);
+    assert_eq!(market.take_fills(), [(4, 100, 1, 0)]);
+}
+
+/// The one walk over the makers against the plain way: one order after the
+/// other, each taking what the ones before have left.
+#[test]
+fn one_unlock_releases_many_orders_in_order() {
+    const ORDERS: u64 = 20_000;
+    let mut rng = SimRng::new(3);
+    for side in [BID, ASK] {
+        let sign = if side == BID { 1 } else { -1 };
+        let mut market = Market::new(FillModel::ExactL3Fifo);
+        let mut events = Vec::new();
+        let mut report = |market: &mut Market, command: Command| {
+            events.clear();
+            market.book.apply_delta(command, &mut events).unwrap();
+            let (tracker, fills) = (&mut market.tracker, &mut market.fills);
+            tracker.apply(&command, &events, &market.book, fills);
+        };
+        let order = |id, side, price, qty| {
+            Command::Add(NewOrder {
+                order_id: OrderId(id),
+                trader_id: TraderId(0),
+                side,
+                price: Price(price),
+                qty: Qty(qty),
+                tif: TimeInForce::Gtc,
+                stp: StpMode::None,
+                timestamp: Timestamp(0),
+            })
+        };
+        // Our orders at 40 prices, then a book that is locked at a price worse than
+        // all of them, with makers at 60 prices.
+        let mut expected = Vec::new();
+        for id in 1..=ORDERS {
+            let price = 1_000 + sign * rng.below(40) as i64;
+            let qty = 1 + rng.below(5);
+            let tif = TimeInForce::Gtc;
+            market.submit(id, side, price, qty, tif).unwrap();
+            expected.push((id, price, qty));
+        }
+        let locker = 1_000_000;
+        let lock = 1_000 - sign * 20;
+        report(&mut market, order(locker, side, lock, 1));
+        report(&mut market, order(3_000_000, side.opposite(), lock, 7));
+        for maker in 0..600 {
+            let price = 1_000 + sign * (rng.below(60) as i64 - 20);
+            let qty = 1 + rng.below(200);
+            let command = order(2_000_000 + maker, side.opposite(), price, qty);
+            report(&mut market, command);
+        }
+        assert!(market.book.is_locked() && market.fills.is_empty());
+
+        // By price, then by arrival.
+        expected.sort_by_key(|&(id, price, _)| (-sign * price, id));
+        let makers: Vec<_> = market
+            .book
+            .l2_snapshot(side.opposite(), 1_000)
+            .iter()
+            .flat_map(|level| market.book.orders_at(side.opposite(), level.price))
+            .collect();
+        let mut taken = vec![0; makers.len()];
+        for &(_, limit, mut wanted) in &expected {
+            for (maker, taken) in makers.iter().zip(&mut taken) {
+                if !is_marketable(side, Price(limit), maker.price) {
+                    break;
+                }
+                let take = wanted.min(maker.qty.0 - *taken);
+                *taken += take;
+                wanted -= take;
+            }
+        }
+        let some = taken.iter().zip(&makers);
+        assert!(some.clone().any(|(&t, m)| t == m.qty.0) && some.clone().any(|(&t, _)| t == 0));
+
+        let order_id = OrderId(locker);
+        report(&mut market, Command::Cancel { order_id });
+        let filled: Vec<_> = expected.iter().map(|&(i, p, q)| (i, p, q, 0)).collect();
+        assert_eq!(market.take_fills(), filled);
+        assert!(!market.tracker.has_resting());
+        for (maker, &taken) in makers.iter().zip(&taken) {
+            let depleted = market.tracker.orders.get(maker.order_id).unwrap().depleted;
+            assert_eq!(depleted, taken, "{maker:?}");
+        }
+        let depleted = taken.iter().filter(|&&t| t > 0).count();
+        assert_eq!(market.tracker.depleted_orders, depleted);
+    }
+}
+
 /// Random flow with probe orders: the quantity ahead must always be that of the
 /// historical orders that were there first and have not lost their place.
 #[test]

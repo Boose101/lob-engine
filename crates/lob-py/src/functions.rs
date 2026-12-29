@@ -2,20 +2,27 @@
 //!
 //! They all have the same shape: convert and check the arguments, run the job
 //! on plain Rust data without the GIL, wrap the result.
+//!
+//! Input files are read into memory, not mapped. The paths come from the user,
+//! and nothing here can promise that no other process modifies or truncates the
+//! file meanwhile, which with a mapping would be undefined behaviour. The price is
+//! memory for the whole file while the function runs.
+//!
+//! Only regular files are read, and no more of them than their length when they are
+//! opened, so a pipe, a device or a file that keeps growing cannot use up the
+//! memory. There is no other limit: a file that does not fit raises MemoryError.
 
-use std::fs::File;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use lob_core::Price;
 use lob_feed::{
-    ItchConfig, MmapTapeReader, Symbol, SyntheticConfig, SyntheticFeed, TapeMeta, TapeWriter,
+    ItchConfig, OwnedTapeReader, Symbol, SyntheticConfig, SyntheticFeed, TapeMeta, TapeWriter,
 };
 use lob_sim::{
     BacktestConfig, BacktestReport, FeatureConfig, FillModel, FixedLatency, FixedSpreadMarketMaker,
     MarketMakerParams, NoOpStrategy, ReplayConfig, SimConfig, MAX_CAPACITY, MAX_DEPTH,
 };
-use memmap2::Mmap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -50,10 +57,13 @@ fn price(value: Option<i128>, name: &str) -> PyResult<Option<Price>> {
 
 /// Convert a file of length-prefixed NASDAQ ITCH 5.0 messages to a .lob tape.
 ///
-/// Only orders of the ticker `symbol` are kept, or those of every security if it
-/// is None. `tick_divisor` is the tick size in units of $0.0001. `out_path` is
-/// replaced once the conversion has succeeded. The input must not be modified
-/// while this runs.
+/// Only orders of the ticker `symbol` are kept. If it is None, the input must be
+/// about a single security; a second one raises FeedParseError, since a tape
+/// describes one book. So does a `symbol` that the input does not list, and an
+/// order whose own ticker contradicts the one its locate code stands for.
+/// `tick_divisor` is the tick size in units of $0.0001. The whole input is read
+/// into memory; it must be a regular file. `out_path` is replaced once the conversion has succeeded, and left
+/// alone if it fails.
 #[pyfunction]
 #[pyo3(signature = (itch_path, out_path, *, symbol=None, tick_divisor=1))]
 fn convert_itch_to_tape(
@@ -73,12 +83,7 @@ fn convert_itch_to_tape(
         ..ItchConfig::default()
     };
     let stats = py.allow_threads(move || -> Result<_, JobError> {
-        let input = File::open(itch_path)?;
-        // SAFETY: the mapping is private to this call, read-only, and made from
-        // a read-only handle. The output goes to a different, new file. That
-        // nobody else changes the input meanwhile cannot be enforced; the
-        // documentation demands it.
-        let itch = unsafe { Mmap::map(&input)? };
+        let itch = lob_feed::read_regular_file(itch_path)?;
         replace_file(&out_path, |out| {
             Ok(lob_feed::convert_itch_to_tape(&itch, &config, out)?)
         })
@@ -145,6 +150,14 @@ fn generate_synthetic_tape(
 
 /// Replay a tape through the order book and return its executions.
 ///
+/// A tape converted from ITCH says what happened at the exchange. It is recorded
+/// without matching, so the executions are those on the tape, and the book may be
+/// locked or crossed at times. The orders on a synthetic tape are matched. The
+/// result's `flow` tells which it was.
+///
+/// Tapes written before version 2 of the format raise TapeFormatError, as they do
+/// not say which of the two they need. Convert or generate them again.
+///
 /// `base_price` is a price near the market, around which the fast part of the
 /// book is centred, and `capacity` the number of resting orders to allocate for
 /// up front. Both only affect speed.
@@ -165,7 +178,7 @@ fn replay_tape(
     }
     let (report, elapsed_ns) = py.allow_threads(move || -> Result<_, JobError> {
         let start = Instant::now();
-        let reader = MmapTapeReader::open(path)?;
+        let reader = OwnedTapeReader::open(path)?;
         let report = lob_sim::replay_tape(reader.view(), &config)?;
         Ok((report, nanos_since(start)))
     })?;
@@ -177,7 +190,8 @@ fn replay_tape(
 /// There is a row after every event that changed the book, or with
 /// `sample_interval_ns` > 0 one at every multiple of it. `depth` is the number of
 /// levels K in the `ofi` and `imbalance_lk` columns, at most 256. `base_price` is
-/// a price near the market and only affects speed.
+/// a price near the market and only affects speed. `spread_ticks` is 0 or negative
+/// while the exchange reported a locked or crossed book.
 #[pyfunction]
 #[pyo3(signature = (path, *, depth=5, sample_interval_ns=0, base_price=None))]
 fn extract_features(
@@ -195,7 +209,7 @@ fn extract_features(
     };
     let (report, elapsed_ns) = py.allow_threads(move || -> Result<_, JobError> {
         let start = Instant::now();
-        let reader = MmapTapeReader::open(path)?;
+        let reader = OwnedTapeReader::open(path)?;
         let report = lob_sim::extract_features(reader.view(), &config)?;
         Ok((report, nanos_since(start)))
     })?;
@@ -237,8 +251,10 @@ impl StrategyChoice {
 /// Simulate a strategy on a tape and return the log of its orders.
 ///
 /// What happens at the exchange reaches the strategy after `feed_latency_ns`,
-/// and its orders reach the exchange after `order_latency_ns`. `fill_model`
-/// decides when resting orders trade: "exact_l3_fifo" tracks the queue order by
+/// and its orders reach the exchange after `order_latency_ns`. With feed latency
+/// the strategy decides by a delayed book, while its orders are matched against
+/// the exchange's current one. While that is locked or crossed, they take nothing
+/// and are not filled by quotes. `fill_model` decides when resting orders trade: "exact_l3_fifo" tracks the queue order by
 /// order, "conservative" ignores cancels ahead of the strategy, "pro_rata"
 /// shares every trade out. `seed` drives random latency; with the fixed
 /// latencies available here, it has no effect.
@@ -284,7 +300,7 @@ fn run_backtest(
     };
     let (report, elapsed_ns) = py.allow_threads(move || -> Result<_, JobError> {
         let start = Instant::now();
-        let reader = MmapTapeReader::open(path)?;
+        let reader = OwnedTapeReader::open(path)?;
         let tape = reader.view();
         let report: BacktestReport = match strategy {
             StrategyChoice::NoOp => {

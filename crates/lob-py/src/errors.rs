@@ -1,5 +1,7 @@
 //! The exception hierarchy and the mapping of Rust errors onto it.
 
+use std::io::ErrorKind;
+
 use lob_feed::{ConvertError, SyntheticConfigError, TapeError};
 use lob_sim::SimError;
 use pyo3::create_exception;
@@ -16,7 +18,7 @@ create_exception!(
     lob_engine._core,
     FeedParseError,
     LobEngineError,
-    "The input of a conversion is not valid ITCH 5.0."
+    "The input of a conversion is not valid ITCH 5.0, or not about one security."
 );
 create_exception!(
     lob_engine._core,
@@ -80,6 +82,9 @@ impl From<SimError> for JobError {
 
 fn tape_error(error: TapeError) -> PyErr {
     match error {
+        TapeError::Io(error) if error.kind() == ErrorKind::OutOfMemory => {
+            PyMemoryError::new_err("not enough memory for the input file")
+        }
         // Becomes FileNotFoundError, PermissionError and so on.
         TapeError::Io(error) => error.into(),
         error => TapeFormatError::new_err(error.to_string()),
@@ -95,9 +100,9 @@ impl From<JobError> for PyErr {
             JobError::Convert(ConvertError::Config(error)) => {
                 PyValueError::new_err(error.to_string())
             }
-            JobError::Convert(error @ ConvertError::Parse { .. }) => {
-                FeedParseError::new_err(error.to_string())
-            }
+            JobError::Convert(
+                error @ (ConvertError::Parse { .. } | ConvertError::SymbolNotFound(_)),
+            ) => FeedParseError::new_err(error.to_string()),
             JobError::Synthetic(error) => PyValueError::new_err(error.to_string()),
             JobError::Sim(error) => match error {
                 SimError::Tape { .. } => TapeFormatError::new_err(error.to_string()),

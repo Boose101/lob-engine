@@ -1,9 +1,17 @@
 //! Deterministic L3 limit order book and the domain types shared by every
 //! `lob-engine` crate.
 //!
-//! [`OrderBook::process`] applies one [`Command`] at a time and reports
-//! [`Event`]s to a caller-owned [`EventSink`]. The design is specified in
-//! RFC 0001 (`docs/rfcs/0001-phase1-core-and-ring.md`, section 1).
+//! [`OrderBook`] plays two roles, named by two aliases:
+//!
+//! * [`MatchingEngine`]: [`OrderBook::process`] applies one [`Command`] at a
+//!   time, matching orders that cross, and reports [`Event`]s to a caller-owned
+//!   [`EventSink`]. For simulated order entry.
+//! * [`BookState`]: [`OrderBook::insert`], [`reduce`](OrderBook::reduce),
+//!   [`remove`](OrderBook::remove) and [`replace`](OrderBook::replace) apply what
+//!   a venue reports, without ever matching. For historical data.
+//!
+//! The design is specified in RFC 0001
+//! (`docs/rfcs/0001-phase1-core-and-ring.md`, section 1).
 //!
 //! ```
 //! use lob_core::*;
@@ -52,6 +60,20 @@ pub use api::{
     CancelReason, CapacityError, CapacityPolicy, Command, Event, EventSink, NewOrder, RejectReason,
 };
 pub use book::{L2Level, OrderBook};
+/// An [`OrderBook`] that takes orders and matches them, through
+/// [`process`](OrderBook::process).
+///
+/// Only a name for the role; the type is the same.
+pub type MatchingEngine = OrderBook;
+
+/// An [`OrderBook`] that mirrors a venue's book, through
+/// [`insert`](OrderBook::insert), [`reduce`](OrderBook::reduce),
+/// [`remove`](OrderBook::remove), [`replace`](OrderBook::replace) and
+/// [`apply_delta`](OrderBook::apply_delta).
+///
+/// Only a name for the role; the type is the same.
+pub type BookState = OrderBook;
+
 pub use ladder::LADDER_TICKS;
 pub use slab::PAGE_SIZE;
 pub use types::{OrderId, Price, Qty, Side, StpMode, TimeInForce, Timestamp, TraderId};

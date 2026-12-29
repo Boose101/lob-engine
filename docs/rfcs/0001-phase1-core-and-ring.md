@@ -1,10 +1,10 @@
 # RFC 0001: Phase 1 — `lob-core` L3 Matching Engine & `lob-ring` Lock-Free SPSC
 
-- **Status:** Revised Draft (Decision #1 Updated to Paged Growable Slab — Pending Principal Engineer Rust Sign-Off)
+- **Status:** Implemented; hardening pass pending review
 - **Owner:** Senior Software Engineer - (LOB Engine, Systems)
-- **Reviewers:** Principal Engineer - (Rust) (Initial review folded; Decision #1 revision pending sign-off), Tech Lead - (LOB Engine)
+- **Reviewers:** Principal Engineer - (Rust), Tech Lead - (LOB Engine)
 - **Target Box:** Linux x86_64, 8-core Intel Xeon (48 KiB L1d / 2 MiB L2 per core, 320 MiB L3, 64B cache lines / 128B L2 spatial prefetch pair), `rustc 1.85.1`
-- **Scope:** Subsystem interface contracts, memory layout, concurrency proof surface, and zero-alloc benchmark bar for `lob-core` and `lob-ring`. No production code in this RFC.
+- **Scope:** Subsystem interface contracts, memory layout, concurrency proof surface, and zero-alloc benchmark bar for `lob-core` and `lob-ring`.
 
 ---
 
@@ -41,7 +41,7 @@
 
 ### 1.3 Price-Level Ladder & Intrusive FIFO Queue
 - **`PriceLevel` layout (`#[repr(C)]`, exact 32 bytes — 2 levels per cache line):**
-  - `total_qty: Qty` (8B, updated via `checked_add` to guard against overflow) | `price: Price` (8B) | `head: SlabIndex` (4B) | `tail: SlabIndex` (4B) | `order_count: u32` (4B) | `_pad: u32` (4B).
+  - `total_qty: Qty` (8B, exact sum of the level; see the overflow rule in 1.5) | `price: Price` (8B) | `head: SlabIndex` (4B) | `tail: SlabIndex` (4B) | `order_count: u32` (4B) | `_pad: u32` (4B).
   - Each level maintains an intrusive doubly-linked FIFO queue via `OrderSlot::{prev, next}` (O(1) append, pop-head, and arbitrary-order cancel).
 - **Dense Near-Touch Ladder + 2-Level Hierarchical Bitset (per side):**
   - Contiguous `Box<[PriceLevel]>` of `N = 4096` ticks anchored at `base_price: Price` (128 KiB per side — fits comfortably inside the 2 MiB per-core L2 cache). Dense offset is computed with `i64::checked_sub` (or `i128`) to prevent signed overflow on extreme prices.
@@ -64,7 +64,11 @@
 ### 1.5 L3 Matching Semantics & Public API
 - **Canonical Error Contract:** `pub fn process(&mut self, cmd: Command, sink: &mut impl EventSink) -> Result<(), RejectReason>`.
   - Returning `Err(RejectReason)` guarantees **zero state mutation and zero events emitted to `sink`**.
-  - Caller owns the pre-allocated event buffer (`EventSink`), avoiding per-call `Vec` allocations.
+  - Caller owns the event buffer (`EventSink`); pre-allocated for the largest command, it never allocates. The book itself still can: when it grows under `Growable`, and for price levels outside the dense window.
+  - All checks run before the first mutation and the first event, so a command that has emitted an event can no longer fail.
+- **`BookFull` Atomicity (`Fixed`):** Room is checked up front, and only for an order that does not cross. A crossing `GTC` order rests a remainder only after emptying every crossing level, which frees at least one slot and index entry for it, so it needs no check and cannot trade first and fail later. `IOC` and `FOK` never rest. `Modify` keeps its slot and index entry and never returns `BookFull`.
+- **Level Quantity Overflow:** A level's `total_qty` is a `u64`, and a `Qty` can be as large as `u64::MAX`, so overflow is possible in principle. It is checked with `checked_add` before mutating, and the command fails with `InvalidQty`. Totals never wrap or saturate, and cannot underflow.
+- **`EventSink` Contract:** `on_event(&mut self, event: Event)` is infallible: it returns nothing and cannot veto a command that is already being carried out. A bounded sink that is full must drop the event (and count that, if the caller cares); the book stays correct and only the report has a gap. A command emits at most one event per resting order it trades with or cancels, plus two. Sinks must not panic; a book whose sink has panicked mid-command must be discarded.
 - **Commands:** `Add(NewOrder)`, `Cancel { order_id }`, `Modify { order_id, new_price, new_qty, timestamp }`.
 - **Events:** `Accepted`, `Trade { maker_id, taker_id, price, qty, aggressor_side }`, `Canceled { order_id, remaining_qty, reason }`, `Modified { order_id, new_price, new_qty, lost_priority }`. (No `Event::Rejected` variant in `lob-core`; outer replay loggers can record `Err(RejectReason)` directly without double-handling.)
 - **`RejectReason` variants:** `InvalidOrderId`, `DuplicateOrderId`, `InvalidPrice`, `InvalidQty`, `OrderNotFound`, `BookFull` *(applies only under `CapacityPolicy::Fixed` or theoretical `u32::MAX` exhaustion)*, `PostOnlyWouldCross`, `FokInsufficientLiquidity`.
@@ -85,6 +89,26 @@
   - `CancelNewest`: Cancel incoming aggressor remainder, stop matching.
   - `CancelOldest`: Cancel resting maker, continue matching.
   - `CancelBoth`: Cancel resting maker and aggressor remainder, stop matching.
+
+### 1.6 `BookState` vs. `MatchingEngine`
+`OrderBook` is one storage with two roles. `MatchingEngine` and `BookState` are type aliases of it that name them; a book should be used in one role.
+
+- **`MatchingEngine`:** `process(Command)` as in 1.5. Input is a *request*; the engine decides what trades. For simulated order entry.
+- **`BookState`:** Input is what a venue *reports*. It is applied exactly as reported: never matched, no `Trade` events, and never refused because the book becomes locked or crossed, which is legitimate around halts and auctions.
+
+| Operation | Effect | Errors, in the order checked |
+|---|---|---|
+| `insert(&NewOrder)` | Rests at the tail of its level, whatever its time in force | `InvalidOrderId`, `InvalidPrice`, `InvalidQty` (zero), `DuplicateOrderId`, `InvalidQty` (level overflow), `BookFull` |
+| `reduce(id, by) -> left` | In place, priority kept; removes the order if nothing is left | `InvalidOrderId`, `InvalidQty` (zero), `OrderNotFound`, `InvalidQty` (more than is open) |
+| `remove(id) -> NewOrder` | Removes | `InvalidOrderId`, `OrderNotFound` |
+| `replace(id, new_id, price, qty, timestamp) -> NewOrder` | One step; new id, tail of the target level; side, owner, TIF and STP kept | `InvalidOrderId`, `InvalidPrice`, `InvalidQty` (zero), `OrderNotFound`, `DuplicateOrderId`, `InvalidQty` (level overflow); never `BookFull` |
+
+- On `Err` nothing has changed.
+- `apply_delta(Command, sink)` is the counterpart of `process` for command streams: `Add` is `insert`, `Cancel` is `remove`, a `Modify` to the same price and no higher quantity is an in-place reduction, and any other `Modify` is a `replace` under the same id. It emits exactly one `Accepted`, `Canceled` or `Modified`.
+- `is_locked()` (best bid = best ask) and `is_crossed()` (best bid > best ask) are the explicit signals. `process` alone never makes either true.
+- `process` on a crossed book is well-defined and keeps the error contract, but not recommended. A crossing order can then have a level of its own at its limit price, so the overflow check covers crossing orders too.
+
+*Why one type instead of two:* every query, the simulator, and the strategy context work on `OrderBook` in either role, and a tape's role is only known at run time. The cost is that the compiler does not stop a caller from mixing roles.
 
 ---
 
