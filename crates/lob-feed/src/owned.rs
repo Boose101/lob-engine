@@ -30,13 +30,24 @@ fn open_regular(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, len))
 }
 
-/// Appends up to `len` bytes of `file`, allocating for exactly that many.
-fn read_bounded(file: File, len: u64, out: &mut Vec<u8>) -> io::Result<()> {
+/// Appends up to `len` bytes of `reader`, allocating for exactly that many.
+fn read_bounded<R: Read>(reader: R, len: u64, out: &mut Vec<u8>) -> io::Result<()> {
     let room = usize::try_from(len).map_err(|_| ErrorKind::OutOfMemory)?;
     out.try_reserve_exact(room)
         .map_err(|_| ErrorKind::OutOfMemory)?;
-    file.take(len).read_to_end(out)?;
+    reader.take(len).read_to_end(out)?;
     Ok(())
+}
+
+/// Reads the first `len` bytes of `reader`, which must have that many.
+fn read_exact_len<R: Read>(reader: R, len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_bounded(reader, len, &mut bytes)?;
+    if (bytes.len() as u64) < len {
+        let what = "file became shorter while it was read";
+        return Err(io::Error::new(ErrorKind::UnexpectedEof, what));
+    }
+    Ok(bytes)
 }
 
 /// Reads a regular file into memory, as [`std::fs::read`] does for any file, but
@@ -53,13 +64,7 @@ fn read_bounded(file: File, len: u64, out: &mut Vec<u8>) -> io::Result<()> {
 /// anything is read, and [`ErrorKind::UnexpectedEof`] if the file became shorter.
 pub fn read_regular_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let (file, len) = open_regular(path.as_ref())?;
-    let mut bytes = Vec::new();
-    read_bounded(file, len, &mut bytes)?;
-    if (bytes.len() as u64) < len {
-        let what = "file became shorter while it was read";
-        return Err(io::Error::new(ErrorKind::UnexpectedEof, what));
-    }
-    Ok(bytes)
+    read_exact_len(file, len)
 }
 
 /// A tape file read into memory: the default way to open a tape.
@@ -176,5 +181,27 @@ impl fmt::Debug for OwnedTapeReader {
         f.debug_struct("OwnedTapeReader")
             .field("header", &self.header)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_bytes_are_an_error() {
+        for len in [5, 100] {
+            let error = read_exact_len(&b"tape"[..], len).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(error.to_string(), "file became shorter while it was read");
+        }
+    }
+
+    #[test]
+    fn exactly_the_expected_bytes_are_read() {
+        assert_eq!(read_exact_len(&b"tape"[..], 4).unwrap(), b"tape");
+        assert_eq!(read_exact_len(&b""[..], 0).unwrap(), b"");
+        // What was appended in the meantime is left out.
+        assert_eq!(read_exact_len(&b"tape and more"[..], 4).unwrap(), b"tape");
     }
 }

@@ -160,11 +160,32 @@ impl EventSink for Discard {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Action {
     Add,
     Cancel,
     Modify,
     Cross,
+}
+
+/// The action whose share of the summed weights contains `x`. The weights are
+/// those of adds, cancels, modifies and aggressive orders, in this order.
+fn choose_action(x: f64, weights: [f64; 4]) -> Action {
+    // Zero weights must stay impossible even if rounding makes `x` reach
+    // the sum, hence the fallback to the last positive one.
+    let mut action = Action::Add;
+    let mut bound = 0.0;
+    let candidates = [Action::Add, Action::Cancel, Action::Modify, Action::Cross];
+    for (weight, candidate) in weights.into_iter().zip(candidates) {
+        if weight > 0.0 {
+            action = candidate;
+            bound += weight;
+            if x < bound {
+                break;
+            }
+        }
+    }
+    action
 }
 
 /// Generates a reproducible stream of `Add`, `Cancel` and `Modify` records.
@@ -251,25 +272,7 @@ impl SyntheticFeed {
             ..
         } = self.config;
         let x = self.rng.unit() * (p_add + p_cancel + p_modify + p_cross);
-        // Zero weights must stay impossible even if rounding makes `x` reach
-        // the sum, hence the fallback to the last positive one.
-        let mut action = Action::Add;
-        let mut bound = 0.0;
-        for (weight, candidate) in [
-            (p_add, Action::Add),
-            (p_cancel, Action::Cancel),
-            (p_modify, Action::Modify),
-            (p_cross, Action::Cross),
-        ] {
-            if weight > 0.0 {
-                action = candidate;
-                bound += weight;
-                if x < bound {
-                    break;
-                }
-            }
-        }
-        match action {
+        match choose_action(x, [p_add, p_cancel, p_modify, p_cross]) {
             Action::Add if resting >= 2 * target => Action::Cancel,
             Action::Cancel | Action::Cross if resting <= target / 2 => Action::Add,
             other => other,
@@ -420,6 +423,7 @@ impl fmt::Debug for SyntheticFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::{KIND_ADD, KIND_CANCEL, KIND_MODIFY};
 
     #[test]
     fn split_mix_matches_the_reference_sequence() {
@@ -448,5 +452,241 @@ mod tests {
             assert!(feed.book.order_count() <= 2 * config.target_resting);
         }
         assert_eq!(feed.pool.capacity(), allocated);
+    }
+
+    /// The largest number below a positive `x`.
+    fn just_below(x: f64) -> f64 {
+        f64::from_bits(x.to_bits() - 1)
+    }
+
+    #[test]
+    fn actions_are_chosen_by_cumulative_weight() {
+        use Action::*;
+        // Sums of these weights are exact.
+        for (weights, bounds) in [
+            (
+                [0.5, 0.25, 0.125, 0.125],
+                &[(0.5, Add), (0.75, Cancel), (0.875, Modify), (1.0, Cross)][..],
+            ),
+            // The sum need not be 1.
+            (
+                [1.0, 0.5, 0.25, 0.25],
+                &[(1.0, Add), (1.5, Cancel), (1.75, Modify), (2.0, Cross)],
+            ),
+            // Zero weights are never chosen, wherever they are.
+            ([0.5, 0.25, 0.0, 0.0], &[(0.5, Add), (0.75, Cancel)]),
+            ([1.0, 0.0, 0.0, 0.0], &[(1.0, Add)]),
+            (
+                [0.5, 0.0, 0.25, 0.25],
+                &[(0.5, Add), (0.75, Modify), (1.0, Cross)],
+            ),
+            ([0.0, 0.5, 0.0, 0.5], &[(0.5, Cancel), (1.0, Cross)]),
+            ([0.0, 0.0, 0.5, 0.0], &[(0.5, Modify)]),
+        ] {
+            let mut lower = 0.0;
+            for &(bound, action) in bounds {
+                // A bound itself already belongs to the next action.
+                for x in [lower, just_below(bound)] {
+                    assert_eq!(choose_action(x, weights), action, "{x} in {weights:?}");
+                }
+                lower = bound;
+            }
+            // Rounding can make a draw reach the sum.
+            let &(sum, last) = bounds.last().unwrap();
+            assert_eq!(choose_action(sum, weights), last, "{sum} in {weights:?}");
+        }
+    }
+
+    /// A warmed-up feed with exactly `resting` orders in its book.
+    fn warm_feed(config: SyntheticConfig, resting: usize) -> SyntheticFeed {
+        let mut feed = SyntheticFeed::new(config).unwrap();
+        for _ in 0..resting {
+            let command = feed.passive_order();
+            feed.book.process(command, &mut Discard).unwrap();
+        }
+        assert_eq!(feed.book.order_count(), resting);
+        feed.warmed_up = true;
+        feed
+    }
+
+    /// A configuration that draws nothing but `action`.
+    fn only(action: Action, target_resting: usize) -> SyntheticConfig {
+        let weight = |candidate| f64::from(u8::from(action == candidate));
+        SyntheticConfig {
+            target_resting,
+            p_add: weight(Action::Add),
+            p_cancel: weight(Action::Cancel),
+            p_modify: weight(Action::Modify),
+            p_cross: weight(Action::Cross),
+            ..SyntheticConfig::default()
+        }
+    }
+
+    #[test]
+    fn removals_turn_into_adds_at_half_the_target() {
+        // Half of an odd target is rounded down.
+        for (target, half) in [(10, 5), (11, 5)] {
+            for action in [Action::Cancel, Action::Cross] {
+                for (resting, expected) in [
+                    (half - 1, Action::Add),
+                    (half, Action::Add),
+                    (half + 1, action),
+                ] {
+                    let mut feed = warm_feed(only(action, target), resting);
+                    assert_eq!(
+                        feed.next_action(),
+                        expected,
+                        "{action:?} with {resting} of {target} resting"
+                    );
+                }
+            }
+            let mut feed = warm_feed(only(Action::Modify, target), half);
+            assert_eq!(feed.next_action(), Action::Modify);
+        }
+    }
+
+    #[test]
+    fn adds_turn_into_cancels_at_twice_the_target() {
+        for target in [10, 11] {
+            for (resting, expected) in [
+                (2 * target - 1, Action::Add),
+                (2 * target, Action::Cancel),
+                (2 * target + 1, Action::Cancel),
+            ] {
+                let mut feed = warm_feed(only(Action::Add, target), resting);
+                assert_eq!(feed.next_action(), expected, "{resting} of {target}");
+            }
+        }
+    }
+
+    /// Records counted by [`action_counts`].
+    const COUNTED: u32 = 100_000;
+
+    /// Passive orders, cancels, modifies and aggressive orders among the
+    /// [`COUNTED`] records that follow the warm-up of a feed. Its book must
+    /// never get near the limits, so that every action is the one drawn.
+    fn action_counts(config: SyntheticConfig) -> [u32; 4] {
+        let target = config.target_resting;
+        let mut feed = SyntheticFeed::new(config).unwrap();
+        // The compulsory adds, and the first draw, which ends the warm-up.
+        while !feed.warmed_up {
+            feed.next().expect("the feed outlasts its warm-up");
+        }
+        let mut counts = [0; 4];
+        for _ in 0..COUNTED {
+            let resting = feed.book.order_count();
+            assert!(target / 2 < resting && resting < 2 * target, "{resting}");
+            let record = feed.next().expect("the feed outlasts the count");
+            let ioc = record.tif == TimeInForce::Ioc as u8;
+            counts[match record.kind {
+                KIND_ADD if ioc => 3,
+                KIND_ADD => 0,
+                KIND_CANCEL => 1,
+                KIND_MODIFY => 2,
+                kind => panic!("unexpected kind {kind}"),
+            }] += 1;
+        }
+        counts
+    }
+
+    /// Pins how often each action is drawn, also for weights whose sum is not 1.
+    #[test]
+    fn action_counts_are_pinned() {
+        let balanced = SyntheticConfig {
+            target_resting: 5_000,
+            p_add: 0.4,
+            p_cancel: 0.35,
+            p_modify: 0.2,
+            p_cross: 0.05,
+            // More than the warm-up and the counted records.
+            count: 110_000,
+            ..SyntheticConfig::default()
+        };
+        let sum_of_two = SyntheticConfig {
+            p_add: 0.8,
+            p_cancel: 0.7,
+            p_modify: 0.4,
+            p_cross: 0.1,
+            ..balanced
+        };
+        let sum_of_a_half = SyntheticConfig {
+            p_add: 0.2,
+            p_cancel: 0.175,
+            p_modify: 0.1,
+            p_cross: 0.025,
+            ..balanced
+        };
+        for (config, seed, expected) in [
+            (balanced, 1, [39_908, 34_996, 20_094, 5_002]),
+            (balanced, 2, [39_946, 35_191, 19_961, 4_902]),
+            (balanced, 3, [39_919, 35_113, 19_966, 5_002]),
+            (sum_of_two, 4, [39_962, 35_007, 20_003, 5_028]),
+            (sum_of_a_half, 5, [40_126, 35_009, 19_893, 4_972]),
+        ] {
+            let counts = action_counts(SyntheticConfig { seed, ..config });
+            assert_eq!(counts.iter().sum::<u32>(), COUNTED);
+            assert_eq!(counts, expected, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn config_is_the_one_given() {
+        let config = SyntheticConfig {
+            seed: 9,
+            base_price: Price(5_000),
+            spread_ticks: 7,
+            target_resting: 33,
+            p_add: 0.9,
+            p_cancel: 0.8,
+            p_modify: 0.7,
+            p_cross: 0.6,
+            count: 12,
+        };
+        let mut feed = SyntheticFeed::new(config).unwrap();
+        assert_eq!(*feed.config(), config);
+        assert_eq!(feed.by_ref().count(), 12);
+        assert_eq!(*feed.config(), config);
+    }
+
+    #[test]
+    fn base_price_is_accepted_down_to_the_lowest_positive_bid() {
+        // The lowest accepted base price puts the highest bid at exactly 1, which
+        // tells the strict comparison apart from the non-strict one.
+        for spread_ticks in [1, 2, 3, 4, 1_000, 1_001] {
+            let lowest = 1 + i64::from(spread_ticks / 2);
+            let config = |base_price| SyntheticConfig {
+                base_price: Price(base_price),
+                spread_ticks,
+                target_resting: 100,
+                ..SyntheticConfig::default()
+            };
+            assert_eq!(config(lowest).validate(), Ok(()), "spread {spread_ticks}");
+            assert_eq!(
+                config(lowest - 1).validate(),
+                Err(SyntheticConfigError::BasePriceOutOfRange),
+                "spread {spread_ticks}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_price_is_accepted_up_to_the_validation_limit() {
+        for spread_ticks in [1, 2, 3, 1_000] {
+            let highest = i64::MAX - i64::from(spread_ticks) - DEPTH_TICKS;
+            let config = |base_price| SyntheticConfig {
+                base_price: Price(base_price),
+                spread_ticks,
+                target_resting: 100,
+                ..SyntheticConfig::default()
+            };
+            assert_eq!(config(highest).validate(), Ok(()));
+            // The feed works there, warm-up and all kinds of draws included.
+            let feed = SyntheticFeed::new(config(highest)).unwrap();
+            assert_eq!(feed.take(1_000).count(), 1_000);
+            assert_eq!(
+                config(highest + 1).validate(),
+                Err(SyntheticConfigError::BasePriceOutOfRange)
+            );
+        }
     }
 }

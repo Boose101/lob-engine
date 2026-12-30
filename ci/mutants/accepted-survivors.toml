@@ -1,0 +1,282 @@
+# Reviewed behavioral exemptions: survivors that change observable behavior (Display, Debug
+# or error-source text) but are accepted after review. They are counted and reported apart
+# from the true equivalents below. None at present: the ten found earlier are now caught by
+# tests/formatting.rs in each crate.
+reviewed_exemptions = []
+
+# Accepted surviving mutants of lob-core and lob-feed (RFC 0004).
+# Each entry names one mutant by crate, file, function, mutation text and occurrence, the
+# index among the count mutants with the same text in that function, in source order.
+# fingerprint is the sha256 of the exact source of the function, from its doc comment to
+# its closing brace, with line endings normalized. An entry whose mutant, count or
+# fingerprint changed fails the gate until it is reviewed.
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::modify"
+mutation = "replace < with <= in OrderBook::modify"
+occurrence = 0
+count = 1
+fingerprint = "f700155695e8c68b5c8c42e2b680445491066c0485f8aa524525810b7e0938b1"
+reason = "Equivalent: at equal quantity it only calls reduce(by = 0), which subtracts zero and keeps the debug assertion true."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::modify"
+mutation = "delete field timestamp from struct NewOrder expression in OrderBook::modify"
+occurrence = 0
+count = 1
+fingerprint = "f700155695e8c68b5c8c42e2b680445491066c0485f8aa524525810b7e0938b1"
+reason = "Equivalent: sweep never reads the taker timestamp, and the resting slot's timestamp is set from the parameter afterwards."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "Bitset::next_above"
+mutation = "replace | with ^ in Bitset::next_above"
+occurrence = 0
+count = 1
+fingerprint = "aa0663c9024b952a722e593903358e0ff9352a99b18c9ed47f814ae04ee7b26b"
+reason = "Equivalent: (word << 6) and a bit index of 0..63 occupy disjoint bits, so | and ^ agree."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "Bitset::next_below"
+mutation = "replace | with ^ in Bitset::next_below"
+occurrence = 0
+count = 1
+fingerprint = "aa01b58f10f97aa4391947e57c9855fcdbcd0ef7317951278e15b24c3c66ae43"
+reason = "Equivalent: (word << 6) and a bit index of 0..63 occupy disjoint bits, so | and ^ agree."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "Bitset::lowest_in"
+mutation = "replace | with ^ in Bitset::lowest_in"
+occurrence = 0
+count = 1
+fingerprint = "b038f39e156633745aacebcd69796b13ea814543f1ecb5be9a58f91b425b95eb"
+reason = "Equivalent: (word << 6) and a bit index of 0..63 occupy disjoint bits, so | and ^ agree."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "Bitset::highest_in"
+mutation = "replace | with ^ in Bitset::highest_in"
+occurrence = 0
+count = 1
+fingerprint = "3aa08c1c4971502ca9e9d01d18190cfd0375706be7aa63a7e789152f80fa748d"
+reason = "Equivalent: (word << 6) and a bit index of 0..63 occupy disjoint bits, so | and ^ agree."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::is_deep_better"
+mutation = "replace > with >= in BookSide::is_deep_better"
+occurrence = 0
+count = 1
+fingerprint = "101f8e9569b6b054b16b1f7f9a18cfbc90cfc9040a93dcf1373fa6ecbd0ba6d4"
+reason = "Equivalent: deep levels never sit at base_price, which is inside the dense window, so equality never occurs."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::is_deep_better"
+mutation = "replace < with <= in BookSide::is_deep_better"
+occurrence = 0
+count = 1
+fingerprint = "101f8e9569b6b054b16b1f7f9a18cfbc90cfc9040a93dcf1373fa6ecbd0ba6d4"
+reason = "Equivalent: deep levels never sit at base_price, which is inside the dense window, so equality never occurs."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::level"
+mutation = "replace > with >= in BookSide::level"
+occurrence = 0
+count = 1
+fingerprint = "13cf35a9a2d5f9851afb75f190c0b88c18917d9dfc9648582b0eda9ad26ae202"
+reason = "Equivalent: an emptied dense level is reset to EMPTY (head NONE, total 0), and both callers read only those fields."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::try_for_each_level"
+mutation = "replace > with >= in BookSide::try_for_each_level"
+occurrence = 0
+count = 2
+fingerprint = "ce1d87c0c8e9ab49ecb7134b86bfccb01ba8b888789d2826d3c66f04d954185e"
+reason = "Equivalent: when deep_better_count is 0 the extra deep range is empty, so nothing more is visited."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::try_for_each_level"
+mutation = "replace > with >= in BookSide::try_for_each_level"
+occurrence = 1
+count = 2
+fingerprint = "ce1d87c0c8e9ab49ecb7134b86bfccb01ba8b888789d2826d3c66f04d954185e"
+reason = "Equivalent: when deep_better_count is 0 the extra deep range is empty, so nothing more is visited."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::recenter"
+mutation = "replace - with + in BookSide::recenter"
+occurrence = 0
+count = 1
+fingerprint = "ed3d58829d5054c9d57969e6c0edb23f2a4313def29d5a93f0dcc8005a7860d9"
+reason = "Equivalent: the extra prices pulled from the deep map lie outside the new window and are put straight back into it."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::recenter"
+mutation = "replace - with / in BookSide::recenter"
+occurrence = 0
+count = 1
+fingerprint = "ed3d58829d5054c9d57969e6c0edb23f2a4313def29d5a93f0dcc8005a7860d9"
+reason = "Equivalent: the extra price pulled from the deep map lies outside the new window and is put straight back into it."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/slab.rs"
+function = "OrderSlab::add_page"
+mutation = "replace - with / in OrderSlab::add_page"
+occurrence = 1
+count = 3
+fingerprint = "37b831f6315ded75bb959bcbded1d83cd991531bde63a5d382d7ea96941d06a4"
+reason = "Equivalent: the extra loop iteration writes the last slot's next link, which the following statement overwrites with free_head."
+
+[[survivor]]
+crate = "lob-core"
+file = "crates/lob-core/src/book/state.rs"
+function = "OrderBook::apply_delta"
+mutation = "replace < with <= in OrderBook::apply_delta"
+occurrence = 0
+count = 1
+fingerprint = "882134b35d4fc194a0aaeaf2ec76b75e441c9fb6f4f900d340a202ff58370928"
+reason = "Equivalent: at equal quantity it only calls reduce(by = 0), which subtracts zero and keeps the debug assertion true."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "ItchMessage::parse"
+mutation = "replace | with ^ in ItchMessage::parse"
+occurrence = 0
+count = 1
+fingerprint = "cd241bc221ab89d80185d56d507e327ce46a516b4fe97541f3c5abc5adf0a6cd"
+reason = "Equivalent: the high 16 bits and low 32 bits of the 48-bit timestamp do not overlap, so | and ^ agree."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write"
+mutation = "replace <impl Hasher for OrderRefHasher>::write with ()"
+occurrence = 0
+count = 1
+fingerprint = "088fa453de47eff2b605e9c8986913a36d6d7fcb8c2d5cc86cd1a92eb8511c08"
+reason = "Equivalent: write is unreachable because only u64 keys are hashed, and the hash only picks a bucket."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace <impl Hasher for OrderRefHasher>::write_u64 with ()"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: the hash only picks a bucket; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace * with + in <impl Hasher for OrderRefHasher>::write_u64"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: a different hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace * with / in <impl Hasher for OrderRefHasher>::write_u64"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: a different hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace ^ with | in <impl Hasher for OrderRefHasher>::write_u64"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: a different hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace ^ with & in <impl Hasher for OrderRefHasher>::write_u64"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: a different hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::write_u64"
+mutation = "replace >> with << in <impl Hasher for OrderRefHasher>::write_u64"
+occurrence = 0
+count = 1
+fingerprint = "a1a5307b88b7f12fa29fe310d1d05aa90fc2f0fe7a77f21c970c03828f14cd44"
+reason = "Equivalent for correctness: a different hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::finish"
+mutation = "replace <impl Hasher for OrderRefHasher>::finish -> u64 with 0"
+occurrence = 0
+count = 1
+fingerprint = "81834deb6c2194a41464b4663faf81ec9aef1495f6203e056550abe6a118629f"
+reason = "Equivalent for correctness: a constant hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Hasher for OrderRefHasher>::finish"
+mutation = "replace <impl Hasher for OrderRefHasher>::finish -> u64 with 1"
+occurrence = 0
+count = 1
+fingerprint = "81834deb6c2194a41464b4663faf81ec9aef1495f6203e056550abe6a118629f"
+reason = "Equivalent for correctness: a constant hash only changes bucket placement; lookups still compare keys."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "OwnedTapeReader::open"
+mutation = "replace - with + in OwnedTapeReader::open"
+occurrence = 0
+count = 1
+fingerprint = "c28aae4fc2b823240bbfd0b1fb3987f5cfb92144f37786fdaf1917b73c89f4d3"
+reason = "Equivalent only if the file does not grow during the read: the bounded read stops at end of file, so reading past the record bytes returns the same content."
+
+[[survivor]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "<impl From<TapeEvent> for LobRecord>::from"
+mutation = "delete field kind from struct Self expression in <impl From<TapeEvent> for LobRecord>::from"
+occurrence = 0
+count = 6
+fingerprint = "bc12bb992b775a0a9cc10f062409c2373b32890de83aa2d24ba46cec5ef03737"
+reason = "Equivalent: KIND_ADD is 0, which is also the default kind."

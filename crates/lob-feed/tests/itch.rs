@@ -339,6 +339,24 @@ fn undefined_field_values_are_errors() {
 }
 
 #[test]
+fn every_system_event_code_decodes() {
+    use SystemEventCode::*;
+    for (byte, code) in [
+        (b'O', StartOfMessages),
+        (b'S', StartOfSystemHours),
+        (b'Q', StartOfMarketHours),
+        (b'M', EndOfMarketHours),
+        (b'E', EndOfSystemHours),
+        (b'C', EndOfMessages),
+    ] {
+        assert_eq!(SystemEventCode::from_byte(byte), Some(code));
+    }
+    for byte in [b'Z', b'o', b' ', 0, 0xFF] {
+        assert_eq!(SystemEventCode::from_byte(byte), None);
+    }
+}
+
+#[test]
 fn symbols() {
     let symbol: Symbol = "BRK.A".parse().unwrap();
     assert_eq!(symbol, Symbol(*b"BRK.A   "));
@@ -755,6 +773,100 @@ fn an_invalid_add_does_not_settle_the_ticker() {
     // Known from the add, the ticker also identifies a further locate code.
     n.process(&directory(LOCATE + 1, b"AAPL    ")).unwrap();
     assert_eq!(n.stats().directory_matches, 1);
+}
+
+#[test]
+fn blank_directory_entries_are_told_apart_by_locate_code() {
+    const OTHER: u16 = LOCATE + 1;
+    let (aapl, msft) = (b"AAPL    ", b"MSFT    ");
+    let conflict = |symbol, second| {
+        Err(ParseError::MultipleSymbols {
+            first: security(LOCATE, symbol),
+            second,
+        })
+    };
+    let order = |id, ticker| with_ticker(add(id, b'B', 1, 1), ticker);
+    let spaces = b"        ";
+    // Padding may be spaces or zero bytes. Each blank comes with the ticker that
+    // `security()` reports once the directory has given the real one.
+    //
+    // A space-padded blank entry leaves `security()` blank for good, because
+    // normalize.rs checks `s.symbol == Symbol::NONE` instead of `is_blank()`.
+    // That is a known defect, left for a separate fix; this pins the current value.
+    for (blank, reported) in [(spaces, spaces), (&NONE, aapl)] {
+        let mut n = normalizer(ItchConfig::default());
+        n.process(&directory(LOCATE, blank)).unwrap();
+        let state = (n.stats(), n.security());
+        assert_eq!(state.1, Some(security(LOCATE, blank)));
+        assert_eq!(
+            n.process(&directory(OTHER, blank)),
+            conflict(&NONE, security(OTHER, blank))
+        );
+        assert_eq!((n.stats(), n.security()), state);
+        // The selection is unchanged. The adds are blank too, so as not to give
+        // the ticker away.
+        assert_eq!(events(&mut n, &order(1, blank)).len(), 1);
+        assert_eq!(
+            n.process(&at_locate(order(2, blank), OTHER)),
+            conflict(&NONE, security(OTHER, blank))
+        );
+
+        n.process(&directory(LOCATE, blank)).unwrap();
+        assert_eq!(n.stats().directory_matches, 2);
+
+        // The ticker comes late, and from then on it is what counts.
+        n.process(&directory(LOCATE, aapl)).unwrap();
+        assert_eq!(n.stats().directory_matches, 3);
+        assert_eq!(n.security(), Some(security(LOCATE, reported)));
+        for (id, locate) in [(2, LOCATE), (3, OTHER)] {
+            let state = (n.stats(), n.security());
+            assert_eq!(
+                n.process(&directory(locate, msft)),
+                conflict(aapl, security(locate, msft))
+            );
+            assert_eq!((n.stats(), n.security()), state);
+            assert_eq!(events(&mut n, &order(id, aapl)).len(), 1);
+            assert_eq!(
+                n.process(&at_locate(order(9, aapl), OTHER)),
+                conflict(aapl, security(OTHER, aapl))
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_selected_locate_code_must_keep_its_symbol() {
+    let (aapl, msft) = (b"AAPL    ", b"MSFT    ");
+    let mut n = normalizer(ItchConfig {
+        symbol: Some(Symbol(*aapl)),
+        ..ItchConfig::default()
+    });
+    // Before and after the selection, other securities are just left out.
+    n.process(&directory(LOCATE + 1, msft)).unwrap();
+    assert_eq!((n.stats().directory_matches, n.security()), (0, None));
+    n.process(&directory(LOCATE, aapl)).unwrap();
+    n.process(&directory(LOCATE + 2, msft)).unwrap();
+    let selected = Some(security(LOCATE, aapl));
+    let expected = ParseStats {
+        messages: 3,
+        directory_matches: 1,
+        ..ParseStats::default()
+    };
+    assert_eq!((n.stats(), n.security()), (expected, selected));
+
+    let error = ParseError::SymbolMismatch {
+        expected: Symbol(*aapl),
+        found: security(LOCATE, msft),
+    };
+    assert_eq!(n.process(&directory(LOCATE, msft)), Err(error));
+    assert_eq!((n.stats(), n.security()), (expected, selected));
+    // The selection is unchanged.
+    assert_eq!(events(&mut n, &add(1, b'B', 1, 1)).len(), 1);
+    for (filtered, locate) in [(1, LOCATE + 1), (2, LOCATE + 2)] {
+        let other = at_locate(with_ticker(add(2, b'B', 1, 1), msft), locate);
+        assert_eq!(events(&mut n, &other), []);
+        assert_eq!(n.stats().filtered, filtered);
+    }
 }
 
 // Conversion

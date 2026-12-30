@@ -1,0 +1,131 @@
+# Source files, functions and operator families that produce no mutants, each with the
+# reviewed reason (RFC 0004, appendix G4). The gate fails if one that is not listed here
+# produces none, and if one that is listed starts to produce mutants.
+#
+# [[file]]      crate, file, reason: covers everything in the file
+# [[function]]  crate, file, function, reason
+# [[family]]    crate, file, family, reason: a kind of mutation the baseline had in the
+#               file, such as "BinaryOperator <" or "MatchArm"
+
+[[file]]
+crate = "lob-core"
+file = "crates/lob-core/src/lib.rs"
+reason = "Crate root: module declarations, re-exports and crate docs only."
+
+[[file]]
+crate = "lob-core"
+file = "crates/lob-core/src/book/model_tests.rs"
+reason = "Test-only module with the reference model; the mutation tool does not mutate test code."
+
+[[file]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/lib.rs"
+reason = "Crate root: module declarations, re-exports and crate docs only."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/api.rs"
+function = "<impl Default for CapacityPolicy>::default"
+reason = "The mutation tool skips implementations of Default."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "<impl Default for OrderBook>::default"
+reason = "The mutation tool skips implementations of Default."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/ladder.rs"
+function = "BookSide::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-core"
+file = "crates/lob-core/src/slab.rs"
+function = "OrderSlab::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "Frames<'a>::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "Symbol::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "<impl Default for Symbol>::default"
+reason = "The mutation tool skips implementations of Default."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/mmap.rs"
+function = "MmapTapeReader::open"
+reason = "The mutation tool skips unsafe functions."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "<impl Default for ItchConfig>::default"
+reason = "The mutation tool skips implementations of Default."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "ItchNormalizer::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "<impl Default for SyntheticConfig>::default"
+reason = "The mutation tool skips implementations of Default."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "<impl EventSink for Discard>::on_event"
+reason = "Empty body: there is nothing to mutate."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticFeed::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "TapeHeader::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."
+
+[[function]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "TapeWriter<W>::new"
+reason = "Constructor: the mutation tool skips functions named new; the tests construct through it."

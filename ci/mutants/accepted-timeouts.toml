@@ -1,0 +1,357 @@
+# Accepted timeouts of lob-core and lob-feed (RFC 0004): the baseline timeouts.
+# Each entry names one mutant by crate, file, function, mutation text and occurrence, the
+# index among the count mutants with the same text in that function, in source order.
+# fingerprint is the sha256 of the exact source of the function, from its doc comment to
+# its closing brace, with line endings normalized. An entry whose mutant, count or
+# fingerprint changed fails the gate until it is reviewed.
+# A listed timeout that becomes a survivor fails the gate; one that is caught is reported.
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::sweep"
+mutation = "replace != with == in OrderBook::sweep"
+occurrence = 1
+count = 3
+fingerprint = "ed2837bc44d1c2352189afaeb1309afdfec9837b023157170e3cdb35d4558c71"
+reason = "Endless loop: with cancel-oldest, the maker of the same trader is not canceled, so sweep meets it again and again."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::sweep"
+mutation = "replace != with == in OrderBook::sweep"
+occurrence = 2
+count = 3
+fingerprint = "ed2837bc44d1c2352189afaeb1309afdfec9837b023157170e3cdb35d4558c71"
+reason = "Endless loop: with cancel-newest, sweep goes on instead of returning and meets the same uncanceled maker again and again."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "OrderBook::cancel_resting"
+mutation = "replace OrderBook::cancel_resting with ()"
+occurrence = 0
+count = 1
+fingerprint = "699815f81e235f15a8a506ab52bee0e65683c43fd91ac241237f6d850e0185ac"
+reason = "Endless loop: the canceled maker stays at the front of its level, so sweep meets it again and again."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "IndexEntry::is_empty"
+mutation = "replace IndexEntry::is_empty -> bool with false"
+occurrence = 0
+count = 1
+fingerprint = "c1ec79e9fad541c6cd76693fe76e1ebfa77ece1458d3ae661baebd988e4cb00c"
+reason = "Endless loop: probe never finds an empty entry to stop at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "IndexEntry::is_empty"
+mutation = "replace == with != in IndexEntry::is_empty"
+occurrence = 0
+count = 1
+fingerprint = "c1ec79e9fad541c6cd76693fe76e1ebfa77ece1458d3ae661baebd988e4cb00c"
+reason = "Endless loop: probe takes empty entries for occupied ones and runs around an empty table."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::with_table_size"
+mutation = "replace - with + in OrderIndex::with_table_size"
+occurrence = 0
+count = 2
+fingerprint = "7d88659d840ea4ce67a61a024705e4df463850474c95cd362c910c0d217ac5ae"
+reason = "Endless loop: the mask is wrong, so probe can cycle among a few entries without reaching an empty one."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::with_table_size"
+mutation = "replace - with / in OrderIndex::with_table_size"
+occurrence = 0
+count = 2
+fingerprint = "7d88659d840ea4ce67a61a024705e4df463850474c95cd362c910c0d217ac5ae"
+reason = "Endless loop: the mask is wrong, so probe can cycle among a few entries without reaching an empty one."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::with_table_size"
+mutation = "replace - with / in OrderIndex::with_table_size"
+occurrence = 1
+count = 2
+fingerprint = "7d88659d840ea4ce67a61a024705e4df463850474c95cd362c910c0d217ac5ae"
+reason = "Endless search in a test: the shift is wrong, so backward_shift_handles_wrapped_clusters never finds ids with the home it looks for."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::home"
+mutation = "replace OrderIndex::home -> usize with 0"
+occurrence = 0
+count = 1
+fingerprint = "11ecb273601d527ac633565bd5ad7ccf458d6d887d4307d61e45c0449e0a6a1f"
+reason = "Endless search in a test: every home is 0, so backward_shift_handles_wrapped_clusters never finds ids with the home it looks for."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::home"
+mutation = "replace OrderIndex::home -> usize with 1"
+occurrence = 0
+count = 1
+fingerprint = "11ecb273601d527ac633565bd5ad7ccf458d6d887d4307d61e45c0449e0a6a1f"
+reason = "Endless search in a test: every home is 1, so backward_shift_handles_wrapped_clusters never finds ids with the home it looks for."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::home"
+mutation = "replace >> with << in OrderIndex::home"
+occurrence = 0
+count = 1
+fingerprint = "11ecb273601d527ac633565bd5ad7ccf458d6d887d4307d61e45c0449e0a6a1f"
+reason = "Endless search in a test: homes are wrong, so backward_shift_handles_wrapped_clusters never finds ids with the home it looks for."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::probe"
+mutation = "replace && with || in OrderIndex::probe"
+occurrence = 0
+count = 1
+fingerprint = "c33ef41d20f2f7ff6c2b823fa25a5631912a49c9e164942f10937dc9f75a7e93"
+reason = "Endless loop: probe does not stop at an empty entry when the id is absent."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::probe"
+mutation = "delete ! in OrderIndex::probe"
+occurrence = 0
+count = 1
+fingerprint = "c33ef41d20f2f7ff6c2b823fa25a5631912a49c9e164942f10937dc9f75a7e93"
+reason = "Endless loop: probe passes over empty entries and runs around an empty table."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::probe"
+mutation = "replace & with ^ in OrderIndex::probe"
+occurrence = 0
+count = 1
+fingerprint = "c33ef41d20f2f7ff6c2b823fa25a5631912a49c9e164942f10937dc9f75a7e93"
+reason = "Endless loop: probe alternates between two positions instead of moving on."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::probe"
+mutation = "replace + with * in OrderIndex::probe"
+occurrence = 0
+count = 1
+fingerprint = "c33ef41d20f2f7ff6c2b823fa25a5631912a49c9e164942f10937dc9f75a7e93"
+reason = "Endless loop: probe stays at one occupied entry."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::reserve_one"
+mutation = "replace OrderIndex::reserve_one -> bool with true"
+occurrence = 0
+count = 1
+fingerprint = "af6ff721a1e603adae76bbdfdf8847d38457d970856488195d22f5cbaf7aadcf"
+reason = "Endless loop: the table never grows, so the table fills up and probe never finds the empty entry it stops at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::reserve_one"
+mutation = "replace < with <= in OrderIndex::reserve_one"
+occurrence = 0
+count = 1
+fingerprint = "af6ff721a1e603adae76bbdfdf8847d38457d970856488195d22f5cbaf7aadcf"
+reason = "Endless loop: the smallest table grows one insertion too late, so the table fills up and probe never finds the empty entry it stops at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::reserve_one"
+mutation = "replace / with * in OrderIndex::reserve_one"
+occurrence = 0
+count = 1
+fingerprint = "af6ff721a1e603adae76bbdfdf8847d38457d970856488195d22f5cbaf7aadcf"
+reason = "Endless loop: the load bound exceeds the table size, so the table fills up and probe never finds the empty entry it stops at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::grow"
+mutation = "replace OrderIndex::grow -> bool with true"
+occurrence = 0
+count = 1
+fingerprint = "eef013dce897bd3d84999184eff3735db709828316e98ece46a9a19d7e3460aa"
+reason = "Endless loop: the table never grows, so the table fills up and probe never finds the empty entry it stops at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::insert"
+mutation = "replace += with *= in OrderIndex::insert"
+occurrence = 0
+count = 1
+fingerprint = "b13909be163cdbf6329800965650f0a9e609687541377ae7abed1f37d838815d"
+reason = "Endless loop: the length stays 0 and the table never grows, so the table fills up and probe never finds the empty entry it stops at."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::remove"
+mutation = "replace & with ^ in OrderIndex::remove"
+occurrence = 0
+count = 3
+fingerprint = "a3ee6126b7cd07ecb0e1e73b4f9331106b6d56241852d8f1f2795efd45c65bd6"
+reason = "Endless loop: the scan alternates between two positions instead of moving on to an empty entry."
+
+[[timeout]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::remove"
+mutation = "replace + with * in OrderIndex::remove"
+occurrence = 0
+count = 1
+fingerprint = "a3ee6126b7cd07ecb0e1e73b4f9331106b6d56241852d8f1f2795efd45c65bd6"
+reason = "Endless loop: the scan stays at one occupied entry."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::feed"
+mutation = "replace TapeFeeder<'a>::feed -> Result<usize, TapeError> with Ok(0)"
+occurrence = 0
+count = 1
+fingerprint = "30c2e20f64f5d3f5ea7ee66813b129cd5b234a0dd6444ee0f56eb0079b7c2b85"
+reason = "Endless loop: nothing is fed and the position stays, so callers that loop until is_done never stop."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::feed"
+mutation = "replace TapeFeeder<'a>::feed -> Result<usize, TapeError> with Ok(1)"
+occurrence = 0
+count = 1
+fingerprint = "30c2e20f64f5d3f5ea7ee66813b129cd5b234a0dd6444ee0f56eb0079b7c2b85"
+reason = "Endless loop: nothing is fed and the position stays, so callers that loop until is_done never stop."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::feed"
+mutation = "replace += with -= in TapeFeeder<'a>::feed"
+occurrence = 0
+count = 2
+fingerprint = "30c2e20f64f5d3f5ea7ee66813b129cd5b234a0dd6444ee0f56eb0079b7c2b85"
+reason = "Endless wait: the count underflows and the feeding thread panics, so the consumer thread of feeder_delivers_across_threads waits forever."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::feed"
+mutation = "replace += with -= in TapeFeeder<'a>::feed"
+occurrence = 1
+count = 2
+fingerprint = "30c2e20f64f5d3f5ea7ee66813b129cd5b234a0dd6444ee0f56eb0079b7c2b85"
+reason = "Endless wait: the position underflows and the feeding thread panics, so the consumer thread of feeder_delivers_across_threads waits forever."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::feed"
+mutation = "replace += with *= in TapeFeeder<'a>::feed"
+occurrence = 1
+count = 2
+fingerprint = "30c2e20f64f5d3f5ea7ee66813b129cd5b234a0dd6444ee0f56eb0079b7c2b85"
+reason = "Endless loop: the position stays 0, so feed looks at the first record again and again."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::is_done"
+mutation = "replace TapeFeeder<'a>::is_done -> bool with true"
+occurrence = 0
+count = 1
+fingerprint = "eeee800975ce5bb818bf9e9c2b99b46289ee1eb9eac0a865444500c5f0a47639"
+reason = "Endless wait: feeding stops before the first record, so the consumer thread of feeder_delivers_across_threads waits forever."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::is_done"
+mutation = "replace TapeFeeder<'a>::is_done -> bool with false"
+occurrence = 0
+count = 1
+fingerprint = "eeee800975ce5bb818bf9e9c2b99b46289ee1eb9eac0a865444500c5f0a47639"
+reason = "Endless loop: callers that loop until is_done never stop."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/feeder.rs"
+function = "TapeFeeder<'a>::is_done"
+mutation = "replace == with != in TapeFeeder<'a>::is_done"
+occurrence = 0
+count = 1
+fingerprint = "eeee800975ce5bb818bf9e9c2b99b46289ee1eb9eac0a865444500c5f0a47639"
+reason = "Endless wait: feeding stops before the first record, so the consumer thread of feeder_delivers_across_threads waits forever."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "<impl Iterator for Frames<'a>>::next"
+mutation = "replace + with - in <impl Iterator for Frames<'a>>::next"
+occurrence = 0
+count = 1
+fingerprint = "7f726095d9ceb41220b30ea7ce9759d6bc5f6fa24a3ed5a99101b6fcd26a80be"
+reason = "Endless loop: a frame of two bytes does not move the offset, so the iterator returns it again and again."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "<impl Iterator for SyntheticFeed>::next"
+mutation = "replace <impl Iterator for SyntheticFeed>::next -> Option<LobRecord> with Some(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "92a355374a9e3debb994a9057347597c31e5d8aae67d835939f64b3e72420f00"
+reason = "Endless loop: the feed never ends, so tests that read it to the end never stop."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "TapeView<'a>::record"
+mutation = "replace TapeView<'a>::record -> Option<LobRecord> with None"
+occurrence = 0
+count = 1
+fingerprint = "3c2237cbd53abf0f772aa099452973a7758909cc099cd7bf724111eb2536c072"
+reason = "Endless loop: every tape looks finished to feed, but its position never reaches the end that is_done waits for."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "TapeView<'a>::record"
+mutation = "replace TapeView<'a>::record -> Option<LobRecord> with Some(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "3c2237cbd53abf0f772aa099452973a7758909cc099cd7bf724111eb2536c072"
+reason = "Endless wait: the feeder never gets the real records, so the consumer thread of feeder_delivers_across_threads waits forever."
+
+[[timeout]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "TapeView<'a>::get"
+mutation = "replace TapeView<'a>::get -> Option<Result<TapeEvent, TapeError>> with None"
+occurrence = 0
+count = 1
+fingerprint = "a7e96433248fddec76c141a6480480f40e37aba99fc15245ed65e1d079b186f2"
+reason = "Endless loop: every tape looks finished to feed, but its position never reaches the end that is_done waits for."

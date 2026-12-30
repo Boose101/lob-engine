@@ -1,0 +1,348 @@
+# Reviewed changes of the mutant population against rust-baseline-manifest.json (RFC 0004,
+# Done 10 and appendix D). The gate fails if a change is not listed here, and if an entry
+# no longer applies. Entries are [[mutant]] tables with the fields of
+# accepted-survivors.toml and change, which is one of:
+#
+#   added           not in the baseline, and compiles
+#   added-unviable  not in the baseline, and does not compile
+#   removed         in the baseline, but no longer generated; count is that of the
+#                   baseline, and fingerprint is the sha256 of the whole file
+#   reclassified    compiled at the baseline, but no longer does
+#   X-to-Y          in both with another outcome, for example missed-to-caught,
+#                   timeout-to-caught or unviable-to-caught; X is the outcome at the
+#                   baseline (caught, missed, timeout or unviable) and Y the one now
+#                   (caught, missed or timeout)
+#
+#   timeout-or-caught  in both, a timeout at the baseline that is now caught or times out
+#                   again; it is not stale for either outcome, and it is stale or fails
+#                   for any other outcome now (missed or unviable) or if the mutant is
+#                   gone. Like a timeout-to-caught entry, it does not accept the timeout
+#                   itself: the mutant also needs its entry in accepted-timeouts.toml.
+#
+# An entry for a change of outcome is stale unless both outcomes are the recorded ones,
+# except timeout-or-caught, which accepts both outcomes now.
+# The outcome now is only known after a run, so preflight checks just the one at the
+# baseline. The report lists every change of outcome under reclassified, with from and to.
+#
+# A renamed mutant is one removed and one added, unless the manifest records the move of
+# its expression in current. This list accepts no survivors and no timeouts: a mutant
+# that is missed or times out also needs an entry in the list for that.
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "read_exact_len"
+mutation = "replace read_exact_len -> io::Result<Vec<u8>> with Ok(vec![0])"
+occurrence = 0
+count = 1
+fingerprint = "0094dd588c696b26b7a0f0d6c47d63cdeb95c4728b8ef88cf2bd1b153b50621e"
+change = "added"
+reason = "The private helper read_exact_len was split out of read_regular_file so that tests can reach it, and this is the helper's own mutant. Its unit tests catch it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "read_exact_len"
+mutation = "replace read_exact_len -> io::Result<Vec<u8>> with Ok(vec![1])"
+occurrence = 0
+count = 1
+fingerprint = "0094dd588c696b26b7a0f0d6c47d63cdeb95c4728b8ef88cf2bd1b153b50621e"
+change = "added"
+reason = "The private helper read_exact_len was split out of read_regular_file so that tests can reach it, and this is the helper's own mutant. Its unit tests catch it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "read_exact_len"
+mutation = "replace read_exact_len -> io::Result<Vec<u8>> with Ok(vec![])"
+occurrence = 0
+count = 1
+fingerprint = "0094dd588c696b26b7a0f0d6c47d63cdeb95c4728b8ef88cf2bd1b153b50621e"
+change = "added"
+reason = "The private helper read_exact_len was split out of read_regular_file so that tests can reach it, and this is the helper's own mutant. Its unit tests catch it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "choose_action"
+mutation = "replace choose_action -> Action with Default::default()"
+occurrence = 0
+count = 1
+fingerprint = "f0c8a3e0a2e354c0093be93fd98ac7c7549d15514fb91b6ab4d2bd16db800223"
+change = "added-unviable"
+reason = "The private helper choose_action was split out of SyntheticFeed::next_action so that tests can reach it, and this is the helper's own mutant. It does not compile because Action has no Default, like the same mutant of next_action at the baseline."
+
+[[mutant]]
+crate = "lob-core"
+file = "crates/lob-core/src/slab.rs"
+function = ""
+mutation = "replace & with ^"
+occurrence = 0
+count = 1
+fingerprint = "42b2342adbba95f091cff87313ee9c9ed595fd007bc3b7b5865c93daefdaa8be"
+change = "missed-to-caught"
+reason = "The unit test max_slots_is_every_whole_page_below_the_sentinel in slab.rs catches it: it pins the value of MAX_SLOTS."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "SystemEventCode::from_byte"
+mutation = "delete match arm b'E' in SystemEventCode::from_byte"
+occurrence = 0
+count = 1
+fingerprint = "ac8fcc26debf25ede850c0d2193a1f41ba190d7c2558bcce816b797f78312eec"
+change = "missed-to-caught"
+reason = "The test every_system_event_code_decodes in tests/itch.rs catches it: it decodes every defined code."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "SystemEventCode::from_byte"
+mutation = "delete match arm b'M' in SystemEventCode::from_byte"
+occurrence = 0
+count = 1
+fingerprint = "ac8fcc26debf25ede850c0d2193a1f41ba190d7c2558bcce816b797f78312eec"
+change = "missed-to-caught"
+reason = "The test every_system_event_code_decodes in tests/itch.rs catches it: it decodes every defined code."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "ItchNormalizer::directory_entry"
+mutation = "replace && with || in ItchNormalizer::directory_entry"
+occurrence = 1
+count = 2
+fingerprint = "504ac81f893aab8e841b912772845407c01a5f286a15e3fb4deeac69e2ee8d2f"
+change = "missed-to-caught"
+reason = "The test blank_directory_entries_are_told_apart_by_locate_code in tests/itch.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/normalize.rs"
+function = "ItchNormalizer::directory_entry"
+mutation = "replace == with != in ItchNormalizer::directory_entry"
+occurrence = 1
+count = 5
+fingerprint = "504ac81f893aab8e841b912772845407c01a5f286a15e3fb4deeac69e2ee8d2f"
+change = "missed-to-caught"
+reason = "The test blank_directory_entries_are_told_apart_by_locate_code in tests/itch.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "read_exact_len"
+mutation = "replace < with > in read_exact_len"
+occurrence = 0
+count = 1
+fingerprint = "0094dd588c696b26b7a0f0d6c47d63cdeb95c4728b8ef88cf2bd1b153b50621e"
+change = "missed-to-caught"
+reason = "The unit test missing_bytes_are_an_error in owned.rs catches it: it reads fewer bytes than expected."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticConfig::validate"
+mutation = "replace + with * in SyntheticConfig::validate"
+occurrence = 0
+count = 1
+fingerprint = "cb4cb1decbab39a144e299db669ebf9c47773e98bd44a88d531b529f7981509d"
+change = "missed-to-caught"
+reason = "The unit test base_price_is_accepted_up_to_the_validation_limit in synthetic.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticFeed::config"
+mutation = "replace SyntheticFeed::config -> &SyntheticConfig with Box::leak(Box::new(Default::default()))"
+occurrence = 0
+count = 1
+fingerprint = "0aafd5fc288da61f555c1a3a44d8fdf1da6fbb7fb618779c8037fe11404a1151"
+change = "missed-to-caught"
+reason = "The unit test config_is_the_one_given in synthetic.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticFeed::next_action"
+mutation = "replace * with / in SyntheticFeed::next_action"
+occurrence = 0
+count = 2
+fingerprint = "96e83e0fed9420385ae9915f9da6a7568c564de7f10c942347497dbb36e17962"
+change = "missed-to-caught"
+reason = "The unit test action_counts_are_pinned in synthetic.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticFeed::next_action"
+mutation = "replace / with % in SyntheticFeed::next_action"
+occurrence = 0
+count = 1
+fingerprint = "96e83e0fed9420385ae9915f9da6a7568c564de7f10c942347497dbb36e17962"
+change = "missed-to-caught"
+reason = "The unit test removals_turn_into_adds_at_half_the_target in synthetic.rs catches it."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "choose_action"
+mutation = "replace < with <= in choose_action"
+occurrence = 0
+count = 1
+fingerprint = "f0c8a3e0a2e354c0093be93fd98ac7c7549d15514fb91b6ab4d2bd16db800223"
+change = "missed-to-caught"
+reason = "The unit test actions_are_chosen_by_cumulative_weight in synthetic.rs catches it: it draws at the exact bounds."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "choose_action"
+mutation = "replace > with >= in choose_action"
+occurrence = 0
+count = 1
+fingerprint = "f0c8a3e0a2e354c0093be93fd98ac7c7549d15514fb91b6ab4d2bd16db800223"
+change = "missed-to-caught"
+reason = "The unit test actions_are_chosen_by_cumulative_weight in synthetic.rs catches it: it covers zero weights."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "SyntheticFeed::next_action"
+mutation = "replace match guard resting <= target / 2 with false in SyntheticFeed::next_action"
+occurrence = 0
+count = 1
+fingerprint = "96e83e0fed9420385ae9915f9da6a7568c564de7f10c942347497dbb36e17962"
+change = "missed-to-caught"
+reason = "The unit test removals_turn_into_adds_at_half_the_target in synthetic.rs catches it."
+
+[[mutant]]
+crate = "lob-core"
+file = "crates/lob-core/src/api.rs"
+function = "<impl fmt::Display for RejectReason>::fmt"
+mutation = "replace <impl fmt::Display for RejectReason>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "f3570b4c587dc1ad64901bea31ee2dc4c343a3e637800311b5b01b8ec3c44437"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-core/tests/formatting.rs catch it: they check that Display of every RejectReason variant is not empty."
+
+[[mutant]]
+crate = "lob-core"
+file = "crates/lob-core/src/api.rs"
+function = "<impl fmt::Display for CapacityError>::fmt"
+mutation = "replace <impl fmt::Display for CapacityError>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "4bb7c322cb25e454675e4bc0ccabed20c67bcfb0b070d12a9d700cb900fe4224"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-core/tests/formatting.rs catch it: they check that Display of CapacityError is not empty."
+
+[[mutant]]
+crate = "lob-core"
+file = "crates/lob-core/src/book.rs"
+function = "<impl fmt::Debug for OrderBook>::fmt"
+mutation = "replace <impl fmt::Debug for OrderBook>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "92613be7e018d4ebb18ce049c10581b9b31a07491cfe4c9fc7de1d071f524c65"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-core/tests/formatting.rs catch it: they check that Debug of OrderBook starts with OrderBook."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/convert.rs"
+function = "<impl std::error::Error for ConvertError>::source"
+mutation = "replace <impl std::error::Error for ConvertError>::source -> Option<&(dyn std::error::Error +'static)> with None"
+occurrence = 0
+count = 1
+fingerprint = "28124a096841a6f19b0f56193b769e1a4444310c23856e5e36718a3ce8461ebf"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that ConvertError::Config and ConvertError wrapping a TapeError::Io both return Some from source()."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/mmap.rs"
+function = "<impl fmt::Debug for MmapTapeReader>::fmt"
+mutation = "replace <impl fmt::Debug for MmapTapeReader>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "89a02b51aba4fe768dc6d7ef621cf75b1210cb5a6a392dad40b33965c909fcca"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that Debug of MmapTapeReader names the type."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/owned.rs"
+function = "<impl fmt::Debug for OwnedTapeReader>::fmt"
+mutation = "replace <impl fmt::Debug for OwnedTapeReader>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "7f26cd18b62bd129130b6d031e7892ee5d76721a15b19e72e02310622ee9f11d"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that Debug of OwnedTapeReader names the type."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "<impl fmt::Display for SyntheticConfigError>::fmt"
+mutation = "replace <impl fmt::Display for SyntheticConfigError>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "e9a1ccd71af8c0c12003036da7c1e71d6879979f7adb864105b6c630e8cdf254"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that Display of SyntheticConfigError is not empty."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/synthetic.rs"
+function = "<impl fmt::Debug for SyntheticFeed>::fmt"
+mutation = "replace <impl fmt::Debug for SyntheticFeed>::fmt -> fmt::Result with Ok(Default::default())"
+occurrence = 0
+count = 1
+fingerprint = "27ce5b15e03c7a4b4a56058e92662597b319e29469671853b17f0ffb5c5d2dfd"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that Debug of SyntheticFeed names the type."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "<impl std::error::Error for TapeError>::source"
+mutation = "replace <impl std::error::Error for TapeError>::source -> Option<&(dyn std::error::Error +'static)> with None"
+occurrence = 0
+count = 1
+fingerprint = "6e1b169edf740a321ce2ba324be3e4bc4ed905793226ba54b071c91dae60fc74"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that TapeError::Io returns Some from source()."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/tape.rs"
+function = "<impl std::error::Error for TapeError>::source"
+mutation = "delete match arm Self::Io(error) in <impl std::error::Error for TapeError>::source"
+occurrence = 0
+count = 1
+fingerprint = "6e1b169edf740a321ce2ba324be3e4bc4ed905793226ba54b071c91dae60fc74"
+change = "missed-to-caught"
+reason = "The tests in crates/lob-feed/tests/formatting.rs catch it: they check that TapeError::Io returns Some from source()."
+
+[[mutant]]
+crate = "lob-core"
+file = "crates/lob-core/src/index.rs"
+function = "OrderIndex::insert"
+mutation = "replace += with *= in OrderIndex::insert"
+occurrence = 0
+count = 1
+fingerprint = "b13909be163cdbf6329800965650f0a9e609687541377ae7abed1f37d838815d"
+change = "timeout-or-caught"
+reason = "The outcome is timeout or caught depending on box load: len stays 0, so a later probe of a full table can loop until the timeout, as in rebaseline-7e. When the run is not starved the tests catch it: in rebaseline-8a, behaves_like_a_hash_map and fixed_table_never_grows fail in under a second, because check() finds one live entry while len is 0."
+
+[[mutant]]
+crate = "lob-feed"
+file = "crates/lob-feed/src/itch.rs"
+function = "<impl Iterator for Frames<'a>>::next"
+mutation = "replace + with - in <impl Iterator for Frames<'a>>::next"
+occurrence = 0
+count = 1
+fingerprint = "7f726095d9ceb41220b30ea7ce9759d6bc5f6fa24a3ed5a99101b6fcd26a80be"
+change = "timeout-or-caught"
+reason = "The outcome is timeout or caught depending on box load: a short frame can leave the offset where it was, so arbitrary_bytes_never_panic can loop until the timeout, as in rebaseline-7e. When the run is not starved the tests catch it: in rebaseline-8a, frames_end_with_the_buffer_or_a_zero_length and truncation_errors_are_exact fail in under a second on the overflow of LEN_PREFIX - len."

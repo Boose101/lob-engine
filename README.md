@@ -53,6 +53,56 @@ runs is pending until they are fixed and the default:
 uv run python benchmarks/walk_forward_scaling.py
 ```
 
+## Mutation gate (Rust)
+
+`scripts/gate_mutants.sh` runs cargo-mutants on `lob-core` and `lob-feed` and checks
+every outcome (RFC 0004). It needs cargo and rustc 1.85.1, cargo-mutants 27.1.0, Python
+3.11 or newer and close to an hour. The script sets `PATH=/usr/bin:/bin`, so cargo and
+rustc 1.85.1 must be on that path; an installation only in `~/.cargo/bin` is not found.
+The output directory must be new or empty, outside the checkout, and not under `/tmp`,
+`/var/tmp` or `/dev/shm`. A live run needs `--stamp-id` with the 64-hex id of the build
+stamp it is evidence for:
+
+```sh
+scripts/gate_mutants.sh --rust --out ../gate-output --stamp-id STAMP_ID
+python3 scripts/test_gate_mutants_rust.py   # tests of the gate itself
+```
+
+It exits with 0 if the gate passes, 1 if it fails and 2 if the setup or the results
+are unusable. `gate-rust-report.json` in the output directory has the details.
+`--from-results DIR` checks earlier results again, for diagnosis only.
+
+A surviving mutant needs a test that catches it. If no test can, because the mutant
+behaves the same or differs only in a way that is not worth pinning, accept it:
+
+1. Copy its entry from `unexplained_entries` in the report to a `[[survivor]]` table in
+   `ci/mutants/accepted-survivors.toml`.
+2. Add a `reason` that says why it is equivalent, or which difference is accepted.
+   A survivor that changes observable behavior but is accepted after review goes in a
+   `[[reviewed_exemptions]]` table instead. The gate checks it like an accepted survivor
+   and reports it separately.
+3. Have the entry reviewed, and run the gate again.
+
+An entry holds only while its function stays the same. After a change to the function,
+review the entry again and take over the new fingerprint or count that the gate prints.
+
+Mutants that appear, disappear or change their outcome compared with
+`ci/mutants/rust-baseline-manifest.json` need a recorded review as well, even if a missed
+one is now caught. Copy the entry from `unreviewed_population_changes` in the report to a
+`[[mutant]]` table in `ci/mutants/rust-reviewed-population.toml`, add a `reason`, and have
+it reviewed. This does not accept a survivor or a timeout: that still needs its own entry.
+Changes of outcome are only known after the run; the others are checked before it.
+
+For a renamed function:
+
+1. Record each mutant with the old name as `removed` and each with the new name as `added`.
+   Once all the old ones are recorded, the gate no longer expects the old function.
+2. A new mutant that does not compile needs `change = "added-unviable"` instead of
+   `"added"`. The check before the run cannot tell and suggests `"added"`; the report
+   after the run names the right one.
+3. Move the entries of the function in the other lists of `ci/mutants` to the new name,
+   with the new `mutation` text and `fingerprint`.
+
 ## Python
 
 ```python

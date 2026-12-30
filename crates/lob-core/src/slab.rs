@@ -320,4 +320,13 @@ mod tests {
             assert_eq!(new(policy), Some(CapacityError::TooLarge));
         }
     }
+
+    #[test]
+    fn max_slots_is_every_whole_page_below_the_sentinel() {
+        assert_eq!(MAX_SLOTS, 4_294_950_912);
+        assert_eq!(MAX_SLOTS % PAGE_SIZE, 0);
+        // One more page would include the sentinel.
+        let next = std::hint::black_box(MAX_SLOTS) as u64 + PAGE_SIZE as u64;
+        assert!(next > u64::from(u32::MAX));
+    }
 }
